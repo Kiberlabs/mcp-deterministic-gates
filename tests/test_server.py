@@ -259,3 +259,42 @@ def test_live_stdio_subprocess_pipe_end_to_end() -> None:
     assert r2["result"]["isError"] is False
     payload = json.loads(r2["result"]["content"][0]["text"])
     assert payload["mode"] == "offline_demo"
+
+
+@pytest.mark.parametrize(
+    "bad_port_url",
+    [
+        "https://example.com:99999/hook",
+        "https://example.com:abc/hook",
+        "https://example.com:0/hook",
+    ],
+)
+def test_stdio_tools_call_handles_invalid_port_without_crashing(bad_port_url: str) -> None:
+    server = MCPServer(ApifyGateClient(offline_demo=True))
+    responses = _run_ndjson(
+        server,
+        [
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spain_eu_b2b_tenders",
+                        "arguments": {
+                            "country": "ESP",
+                            "maxItems": 5,
+                            "customEndpointUrl": bad_port_url,
+                        },
+                    },
+                }
+            ),
+            json.dumps({"jsonrpc": "2.0", "id": 100, "method": "ping"}),
+        ],
+    )
+    assert len(responses) == 2
+    assert responses[0]["id"] == 99
+    assert responses[0]["result"]["isError"] is True
+    err_payload = json.loads(responses[0]["result"]["content"][0]["text"])
+    assert err_payload["error"] == "SSRF_INVALID_URL"
+    assert responses[1] == {"jsonrpc": "2.0", "id": 100, "result": {}}

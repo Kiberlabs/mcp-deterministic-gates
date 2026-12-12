@@ -256,3 +256,80 @@ def test_explicit_offline_demo_mode_for_all_5_tools(
     assert res.mode == "offline_demo"
     assert len(res.items) >= 2
     assert all(item["mode"] == "offline_demo" for item in res.items)
+
+
+@pytest.mark.parametrize(
+    "bad_port_url",
+    [
+        "https://example.com:99999/hook",
+        "https://example.com:abc/hook",
+        "https://example.com:0/hook",
+        "https://example.com:/hook",
+        "https://8.8.8.8:0/hook",
+        "https://8.8.8.8:70000/hook",
+    ],
+)
+def test_ssrf_guard_rejects_invalid_and_zero_ports(bad_port_url: str) -> None:
+    with pytest.raises(GateError) as exc:
+        validate_https_url(bad_port_url, field_name="customEndpointUrl")
+    assert exc.value.code == "SSRF_INVALID_URL"
+
+
+def test_ssrf_guard_accepts_valid_non_default_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+    assert validate_https_url("https://api.apify.com:8443/v2") == "https://api.apify.com:8443/v2"
+
+
+@pytest.mark.parametrize(
+    ("location", "expected_prefix"),
+    [
+        ("http://127.0.0.1/steal", "SSRF_SCHEME_BLOCKED"),
+        ("https://169.254.169.254/latest/meta-data/", "SSRF_PRIVATE_IP_BLOCKED"),
+        ("https://evil.example.org/steal", "SSRF_REDIRECT_BLOCKED"),
+    ],
+)
+def test_client_blocks_ssrf_and_cross_host_http_redirects(
+    location: str,
+    expected_prefix: str,
+) -> None:
+    from email.message import Message
+    from mcp_deterministic_gates.client import _SSRFRedirectHandler
+
+    class _FakeRedirectResponse(io.BytesIO):
+        def __init__(self, loc: str) -> None:
+            super().__init__(b"")
+            self.code = 302
+            self.status = 302
+            self.msg = "Found"
+            self.headers = Message()
+            self.headers["Location"] = loc
+
+        def info(self) -> Message:
+            return self.headers
+
+    created_responses: list[_FakeRedirectResponse] = []
+
+    class _RedirectResponder(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> Any:
+            resp = _FakeRedirectResponse(location)
+            created_responses.append(resp)
+            return resp
+
+    opener = urllib.request.build_opener(_RedirectResponder(), _SSRFRedirectHandler())
+    client = ApifyGateClient(
+        token="apify_secret_tok",
+        base_url="https://api.apify.com",
+        offline_demo=False,
+        opener=opener,
+    )
+    try:
+        with pytest.raises(GateError) as exc:
+            client.run_tool("spain_eu_b2b_tenders", {"country": "ESP", "maxItems": 5})
+        assert exc.value.code == expected_prefix
+    finally:
+        for resp in created_responses:
+            resp.close()

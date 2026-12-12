@@ -184,6 +184,26 @@ def validate_https_url(url: str, *, field_name: str = "url") -> str:
             code="SSRF_CREDENTIALS_BLOCKED",
         )
 
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise GateError(
+            f"{field_name} specifies an invalid port",
+            code="SSRF_INVALID_URL",
+        ) from exc
+
+    after_bracket = parsed.netloc.rsplit("]", 1)[-1]
+    if port is None and ":" in after_bracket:
+        raise GateError(
+            f"{field_name} specifies an empty port",
+            code="SSRF_INVALID_URL",
+        )
+    if port is not None and not (1 <= port <= 65535):
+        raise GateError(
+            f"{field_name} specifies an out-of-range port: {port}",
+            code="SSRF_INVALID_URL",
+        )
+
     raw_host = parsed.hostname
     if not raw_host:
         raise GateError(f"{field_name} is missing a valid hostname", code="SSRF_INVALID_URL")
@@ -231,7 +251,7 @@ def validate_https_url(url: str, *, field_name: str = "url") -> str:
 
     # Best-effort DNS resolution guard to block internal rebinding when resolvable
     try:
-        addr_infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+        addr_infos = socket.getaddrinfo(host, port if port is not None else 443, type=socket.SOCK_STREAM)
     except OSError:
         addr_infos = []
 

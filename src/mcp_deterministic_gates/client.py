@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -15,6 +16,42 @@ from mcp_deterministic_gates.tools import TOOLS_BY_NAME, validate_tool_arguments
 
 DEFAULT_APIFY_BASE_URL = "https://api.apify.com"
 _ACTOR_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every HTTP redirect target against SSRF rules before following."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        try:
+            validate_https_url(resolved, field_name="redirect_url")
+            orig_host = (urllib.parse.urlsplit(req.full_url).hostname or "").rstrip(".").lower()
+            next_host = (urllib.parse.urlsplit(resolved).hostname or "").rstrip(".").lower()
+            if orig_host != next_host:
+                raise GateError(
+                    f"Cross-host redirect blocked ({orig_host} -> {next_host})",
+                    code="SSRF_REDIRECT_BLOCKED",
+                )
+        except GateError:
+            if fp is not None:
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+            raise
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SSRFRedirectHandler())
+_STDLIB_URLOPEN = urllib.request.urlopen
 
 
 def normalize_actor_id(actor_id: str) -> str:
@@ -197,6 +234,7 @@ class ApifyGateClient:
         timeout_seconds: int = 60,
         memory_mbytes: int = 256,
         offline_demo: bool | None = None,
+        opener: urllib.request.OpenerDirector | None = None,
     ) -> None:
         raw_base = base_url if base_url is not None else os.environ.get("APIFY_API_BASE_URL", DEFAULT_APIFY_BASE_URL)
         self.base_url = validate_https_url(raw_base, field_name="APIFY_API_BASE_URL").rstrip("/")
@@ -208,6 +246,7 @@ class ApifyGateClient:
         self.memory_mbytes = memory_mbytes
         self._explicit_token = token
         self._explicit_offline_demo = offline_demo
+        self._opener = opener
 
     def is_offline_demo(self) -> bool:
         if self._explicit_offline_demo is not None:
@@ -274,7 +313,15 @@ class ApifyGateClient:
         )
 
         try:
-            with urllib.request.urlopen(request, timeout=float(self.timeout_seconds + 5)) as response:
+            timeout_val = float(self.timeout_seconds + 5)
+            if self._opener is not None:
+                response_cm = self._opener.open(request, timeout=timeout_val)
+            elif urllib.request.urlopen is _STDLIB_URLOPEN:
+                response_cm = _SAFE_OPENER.open(request, timeout=timeout_val)
+            else:
+                response_cm = urllib.request.urlopen(request, timeout=timeout_val)
+
+            with response_cm as response:
                 status = getattr(response, "status", 200)
                 if status not in (200, 201):
                     raise GateError(
