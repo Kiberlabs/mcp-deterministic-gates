@@ -1,0 +1,374 @@
+"""Zero-dependency Apify Actor HTTP client with strict SSRF and bearer-auth enforcement."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import urllib.error
+import urllib.request
+from typing import Any
+
+from mcp_deterministic_gates.models import GateError, GateRunResult, validate_https_url
+from mcp_deterministic_gates.tools import TOOLS_BY_NAME, validate_tool_arguments
+
+DEFAULT_APIFY_BASE_URL = "https://api.apify.com"
+_ACTOR_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def normalize_actor_id(actor_id: str) -> str:
+    """Normalize an Apify Actor identifier (`user/actor` -> `user~actor`) safely."""
+    if not isinstance(actor_id, str):
+        raise GateError("actor_id must be a string", code="INVALID_ACTOR_ID")
+    cleaned = actor_id.strip()
+    if not cleaned:
+        raise GateError("actor_id cannot be empty", code="INVALID_ACTOR_ID")
+
+    if "/" in cleaned:
+        parts = cleaned.split("/")
+        if len(parts) != 2:
+            raise GateError(f"Invalid actor_id format: {actor_id}", code="INVALID_ACTOR_ID")
+        normalized = f"{parts[0]}~{parts[1]}"
+    else:
+        normalized = cleaned
+
+    segments = normalized.split("~")
+    if len(segments) not in (1, 2):
+        raise GateError(f"Invalid actor_id format: {actor_id}", code="INVALID_ACTOR_ID")
+    for seg in segments:
+        if seg in (".", "..") or ".." in seg or not _ACTOR_SEGMENT_RE.match(seg):
+            raise GateError(f"Invalid actor_id segment: {actor_id}", code="INVALID_ACTOR_ID")
+    return normalized
+
+
+def _offline_demo_items(tool_name: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
+    """Deterministic synthetic payloads returned ONLY when offline demo mode is explicitly requested."""
+    if tool_name == "spain_eu_b2b_tenders":
+        country = arguments.get("country", "ESP")
+        query = arguments.get("query", "software")
+        return [
+            {
+                "mode": "offline_demo",
+                "recordType": "tender-record",
+                "noticeId": "TED-2026-ESP-009182",
+                "title": f"Plataforma cloud y automatizacion B2B ({query})",
+                "country": country,
+                "cpv": "72200000",
+                "estimatedBudgetEur": 145000.0,
+                "publicationDate": "2026-12-10",
+                "buyer": "Ministerio de Transformacion Digital (Demo)",
+                "ssrfValidated": True,
+            },
+            {
+                "mode": "offline_demo",
+                "recordType": "market-valuation",
+                "country": country,
+                "query": query,
+                "trimmedCount": 12,
+                "medianBudgetEur": 120000.0,
+                "p40BudgetEur": 98500.0,
+                "liquidityScore": 78,
+                "lowLiquidity": False,
+            },
+        ]
+
+    if tool_name == "eu_invoice_verifactu_gate":
+        return [
+            {
+                "mode": "offline_demo",
+                "recordType": "invoice-audit",
+                "invoiceNumber": "INV-2026-001",
+                "vendorVat": "ESB12345674",
+                "ibanValid": True,
+                "verifactuReady": True,
+                "verdict": "PASS",
+                "riskScore": 0,
+                "flags": [],
+            },
+            {
+                "mode": "offline_demo",
+                "recordType": "audit-summary",
+                "processed": 1,
+                "passCount": 1,
+                "reviewCount": 0,
+                "blockedCount": 0,
+                "sha256": "demo_e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            },
+        ]
+
+    if tool_name == "rag_citation_hallucination_gate":
+        suite_name = arguments.get("suiteName", "rag-eval-suite")
+        return [
+            {
+                "mode": "offline_demo",
+                "recordType": "eval-case",
+                "caseId": "demo-pass-gdpr",
+                "verdict": "PASS",
+                "citedSections": ["POL-GDPR-2026#art-33"],
+                "unsupportedClaims": [],
+            },
+            {
+                "mode": "offline_demo",
+                "recordType": "eval-case",
+                "caseId": "demo-blocked-hallucination",
+                "verdict": "HALLUCINATION_BLOCKED",
+                "citedSections": ["OPS-PROFIT-2026#sec-2.1"],
+                "unsupportedClaims": ["19% commission (source: 12%)", "250 USD (source: 250 EUR)"],
+            },
+            {
+                "mode": "offline_demo",
+                "recordType": "eval-scorecard",
+                "suiteName": suite_name,
+                "totalCases": 2,
+                "passCount": 1,
+                "abstainCount": 0,
+                "blockedCount": 1,
+                "faithfulnessRate": 0.5,
+            },
+        ]
+
+    if tool_name == "b2b_lead_triage_gdpr_gate":
+        return [
+            {
+                "mode": "offline_demo",
+                "recordType": "lead-triage",
+                "senderId": "es-lead-001",
+                "lang": "es",
+                "state": "QUALIFIED",
+                "estimatedBudgetEur": 2500.0,
+                "gdprOptOut": False,
+                "spamBlocked": False,
+            },
+            {
+                "mode": "offline_demo",
+                "recordType": "lead-triage",
+                "senderId": "ca-optout-003",
+                "lang": "ca",
+                "state": "OPTED_OUT",
+                "estimatedBudgetEur": None,
+                "gdprOptOut": True,
+                "spamBlocked": False,
+            },
+            {
+                "mode": "offline_demo",
+                "recordType": "triage-summary",
+                "processed": 2,
+                "qualifiedCount": 1,
+                "optedOutCount": 1,
+                "spamBlockedCount": 0,
+            },
+        ]
+
+    if tool_name == "ecommerce_tukey_margin_sieve":
+        return [
+            {
+                "mode": "offline_demo",
+                "recordType": "sku-sieve",
+                "sku": "MAK-DRILL-18V",
+                "verdict": "APPROVED",
+                "p40BenchmarkEur": 84.4,
+                "netMarginPct": 28.4,
+                "netProfitEur": 24.4,
+                "liquidityScore": 84,
+                "priceDropAlert": False,
+            },
+            {
+                "mode": "offline_demo",
+                "recordType": "sieve-summary",
+                "evaluated": 1,
+                "approvedCount": 1,
+                "rejectedCount": 0,
+                "priceDropAlerts": 0,
+            },
+        ]
+
+    raise GateError(f"Unknown tool: {tool_name}", code="UNKNOWN_TOOL")
+
+
+class ApifyGateClient:
+    """Typed stdlib client for executing KiberLabs deterministic Apify Actors."""
+
+    def __init__(
+        self,
+        *,
+        token: str | None = None,
+        base_url: str | None = None,
+        timeout_seconds: int = 60,
+        memory_mbytes: int = 256,
+        offline_demo: bool | None = None,
+    ) -> None:
+        raw_base = base_url if base_url is not None else os.environ.get("APIFY_API_BASE_URL", DEFAULT_APIFY_BASE_URL)
+        self.base_url = validate_https_url(raw_base, field_name="APIFY_API_BASE_URL").rstrip("/")
+        if timeout_seconds < 1 or timeout_seconds > 300:
+            raise GateError("timeout_seconds must be between 1 and 300", code="INVALID_CONFIG")
+        if memory_mbytes < 256 or memory_mbytes > 4096:
+            raise GateError("memory_mbytes must be between 256 and 4096", code="INVALID_CONFIG")
+        self.timeout_seconds = timeout_seconds
+        self.memory_mbytes = memory_mbytes
+        self._explicit_token = token
+        self._explicit_offline_demo = offline_demo
+
+    def is_offline_demo(self) -> bool:
+        if self._explicit_offline_demo is not None:
+            return self._explicit_offline_demo
+        return os.environ.get("MCP_GATES_OFFLINE_DEMO", "").strip() == "1"
+
+    def _resolve_token(self) -> str:
+        raw = self._explicit_token if self._explicit_token is not None else os.environ.get("APIFY_TOKEN", "")
+        token = raw.strip()
+        if not token:
+            raise GateError(
+                "APIFY_TOKEN is not set. Set APIFY_TOKEN for live Apify execution or pass "
+                "offline_demo=True / MCP_GATES_OFFLINE_DEMO=1 / --demo explicitly.",
+                code="MISSING_APIFY_TOKEN",
+            )
+        return token
+
+    def build_run_url(self, actor_id: str) -> str:
+        normalized = normalize_actor_id(actor_id)
+        return (
+            f"{self.base_url}/v2/acts/{normalized}/run-sync-get-dataset-items"
+            f"?timeout={self.timeout_seconds}&memory={self.memory_mbytes}"
+        )
+
+    @staticmethod
+    def _validate_endpoint_overrides(arguments: dict[str, Any]) -> None:
+        for field_name in ("customEndpointUrl", "sourceEndpointUrl"):
+            val = arguments.get(field_name)
+            if isinstance(val, str) and val.strip():
+                validate_https_url(val, field_name=field_name)
+
+    def run_tool(self, tool_name: str, arguments: dict[str, Any] | None = None) -> GateRunResult:
+        """Validate arguments + SSRF overrides and execute the target Apify Actor."""
+        spec = TOOLS_BY_NAME.get(tool_name)
+        if spec is None:
+            raise GateError(f"Unknown tool: {tool_name}", code="UNKNOWN_TOOL")
+
+        validated_args = validate_tool_arguments(tool_name, arguments)
+        self._validate_endpoint_overrides(validated_args)
+
+        if self.is_offline_demo():
+            return GateRunResult(
+                tool_name=tool_name,
+                actor_id=spec.actor_id,
+                mode="offline_demo",
+                items=_offline_demo_items(tool_name, validated_args),
+                endpoint_url="offline://demo",
+            )
+
+        token = self._resolve_token()
+        endpoint_url = self.build_run_url(spec.actor_id)
+        payload_bytes = json.dumps(validated_args, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+        request = urllib.request.Request(
+            endpoint_url,
+            data=payload_bytes,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "mcp-deterministic-gates/0.1.0",
+            },
+        )
+
+        try:
+            with urllib.request.urlopen(request, timeout=float(self.timeout_seconds + 5)) as response:
+                status = getattr(response, "status", 200)
+                if status not in (200, 201):
+                    raise GateError(
+                        f"Unexpected Apify HTTP status {status}",
+                        code="UPSTREAM_ERROR",
+                        status_code=status,
+                    )
+                raw_body = response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            raise self._map_http_error(exc, token) from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise GateError(
+                f"Apify synchronous run timed out after {self.timeout_seconds}s",
+                code="TIMEOUT",
+            ) from exc
+        except urllib.error.URLError as exc:
+            reason = exc.reason
+            if isinstance(reason, (TimeoutError, socket.timeout)):
+                raise GateError(
+                    f"Apify synchronous run timed out after {self.timeout_seconds}s",
+                    code="TIMEOUT",
+                ) from exc
+            msg = str(reason).replace(token, "[REDACTED]")
+            raise GateError(f"Apify network error: {msg}", code="NETWORK_ERROR") from exc
+
+        try:
+            parsed = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            raise GateError("Apify returned invalid JSON response", code="INVALID_RESPONSE") from exc
+
+        if isinstance(parsed, list):
+            items = [item if isinstance(item, dict) else {"value": item} for item in parsed]
+        elif isinstance(parsed, dict):
+            items = [parsed]
+        else:
+            raise GateError("Apify dataset response must be a JSON array or object", code="INVALID_RESPONSE")
+
+        return GateRunResult(
+            tool_name=tool_name,
+            actor_id=spec.actor_id,
+            mode="live",
+            items=items,
+            endpoint_url=endpoint_url,
+        )
+
+    @staticmethod
+    def _map_http_error(exc: urllib.error.HTTPError, token: str) -> GateError:
+        code = int(exc.code)
+        detail = ""
+        try:
+            if exc.fp is not None:
+                detail = exc.fp.read().decode("utf-8", errors="replace")[:300]
+        except OSError:
+            detail = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        detail = detail.replace(token, "[REDACTED]").strip()
+        suffix = f": {detail}" if detail else ""
+
+        if code == 402:
+            return GateError(
+                f"Apify payment or usage quota exceeded (HTTP 402){suffix}",
+                code="PAYMENT_REQUIRED",
+                status_code=402,
+            )
+        if code == 429:
+            return GateError(
+                f"Apify rate limit exceeded (HTTP 429){suffix}",
+                code="RATE_LIMITED",
+                status_code=429,
+            )
+        if code in (401, 403):
+            return GateError(
+                f"Apify authentication/authorization failed (HTTP {code}){suffix}",
+                code="AUTH_ERROR",
+                status_code=code,
+            )
+        if code == 404:
+            return GateError(
+                f"Apify Actor not found (HTTP 404){suffix}",
+                code="ACTOR_NOT_FOUND",
+                status_code=404,
+            )
+        if code >= 500:
+            return GateError(
+                f"Apify upstream error (HTTP {code}){suffix}",
+                code="UPSTREAM_ERROR",
+                status_code=code,
+            )
+        return GateError(
+            f"Apify request error (HTTP {code}){suffix}",
+            code="BAD_REQUEST",
+            status_code=code,
+        )

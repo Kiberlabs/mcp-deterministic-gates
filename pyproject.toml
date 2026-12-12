@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-deterministic-gates"
+version = "0.1.0"
+description = "Zero-dependency Python 3.11+ MCP stdio server & typed SDK wrapping 5 deterministic KiberLabs Apify verification gates."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "KiberLabs Engineering", email = "noreply@kiberlabs.github.io" }]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+mcp-deterministic-gates = "mcp_deterministic_gates.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
