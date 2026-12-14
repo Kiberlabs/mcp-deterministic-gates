@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 from typing import Any
 
@@ -475,113 +476,248 @@ DEMO_DEFAULT_ARGUMENTS: dict[str, dict[str, Any]] = {
 }
 
 
-def _check_value_type(key: str, val: Any, schema: dict[str, Any]) -> None:
-    expected_type = schema.get("type")
-    if expected_type == "string":
+_ITEM_NONE = 0
+_ITEM_OBJECT = 1
+_ITEM_STRING = 2
+_ITEM_OBJECT_OR_STRING = 3
+
+_CROSS_NONE = 0
+_CROSS_LEAD_TRIAGE = 1
+_CROSS_ECOMMERCE_SIEVE = 2
+_CROSS_RAG_GATE = 3
+
+
+_T_STR = 1
+_T_BOOL = 2
+_T_INT = 3
+_T_NUM = 4
+_T_ARR = 5
+_T_OBJ = 6
+_T_OTHER = 0
+
+_TYPE_TAG_MAP = {
+    "string": _T_STR,
+    "boolean": _T_BOOL,
+    "integer": _T_INT,
+    "number": _T_NUM,
+    "array": _T_ARR,
+    "object": _T_OBJ,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _FieldValidator:
+    type_tag: int
+    item_mode: int
+    enum_set: frozenset[Any] | None
+    enum_raw: list[Any] | None
+    minimum: int | float | None
+    maximum: int | float | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ToolValidator:
+    valid_keys: frozenset[str]
+    required: tuple[str, ...]
+    fields: dict[str, _FieldValidator]
+    cross_check_mode: int
+
+
+def _compile_field_validator(schema: dict[str, Any]) -> _FieldValidator:
+    expected_type = str(schema.get("type", ""))
+    item_mode = _ITEM_NONE
+    if expected_type == "array":
+        allowed = schema.get("items", {}).get("type")
+        if allowed == "object":
+            item_mode = _ITEM_OBJECT
+        elif allowed == "string":
+            item_mode = _ITEM_STRING
+        elif isinstance(allowed, list):
+            item_mode = _ITEM_OBJECT_OR_STRING
+
+    enum_raw = schema.get("enum")
+    enum_set = frozenset(enum_raw) if enum_raw is not None else None
+    return _FieldValidator(
+        type_tag=_TYPE_TAG_MAP.get(expected_type, _T_OTHER),
+        item_mode=item_mode,
+        enum_set=enum_set,
+        enum_raw=enum_raw,
+        minimum=schema.get("minimum"),
+        maximum=schema.get("maximum"),
+    )
+
+
+def _compile_tool_validator(spec: ActorToolSpec) -> _ToolValidator:
+    properties = spec.input_schema["properties"]
+    if spec.name == "b2b_lead_triage_gdpr_gate":
+        cross_mode = _CROSS_LEAD_TRIAGE
+    elif spec.name == "ecommerce_tukey_margin_sieve":
+        cross_mode = _CROSS_ECOMMERCE_SIEVE
+    elif spec.name == "rag_citation_hallucination_gate":
+        cross_mode = _CROSS_RAG_GATE
+    else:
+        cross_mode = _CROSS_NONE
+
+    return _ToolValidator(
+        valid_keys=frozenset(properties.keys()),
+        required=spec.required,
+        fields={k: _compile_field_validator(v) for k, v in properties.items()},
+        cross_check_mode=cross_mode,
+    )
+
+
+_TOOL_VALIDATORS: dict[str, _ToolValidator] = {
+    spec.name: _compile_tool_validator(spec) for spec in TOOL_SPECS
+}
+
+
+def _validate_field(key: str, val: Any, fv: _FieldValidator) -> None:
+    tag = fv.type_tag
+    if tag == _T_STR:
         if not isinstance(val, str):
             raise GateError(f"Parameter '{key}' must be a string", code="INVALID_PARAMS")
-    elif expected_type == "boolean":
-        if not isinstance(val, bool):
-            raise GateError(f"Parameter '{key}' must be a boolean", code="INVALID_PARAMS")
-    elif expected_type == "integer":
+        if fv.enum_set is not None and val not in fv.enum_set:
+            raise GateError(f"Parameter '{key}' must be one of {fv.enum_raw}", code="INVALID_PARAMS")
+        return
+    if tag == _T_INT:
         if isinstance(val, bool) or not isinstance(val, int):
             raise GateError(f"Parameter '{key}' must be an integer", code="INVALID_PARAMS")
-    elif expected_type == "number":
+        if fv.minimum is not None and val < fv.minimum:
+            raise GateError(f"Parameter '{key}' must be >= {fv.minimum}", code="INVALID_PARAMS")
+        if fv.maximum is not None and val > fv.maximum:
+            raise GateError(f"Parameter '{key}' must be <= {fv.maximum}", code="INVALID_PARAMS")
+        if fv.enum_set is not None and val not in fv.enum_set:
+            raise GateError(f"Parameter '{key}' must be one of {fv.enum_raw}", code="INVALID_PARAMS")
+        return
+    if tag == _T_BOOL:
+        if not isinstance(val, bool):
+            raise GateError(f"Parameter '{key}' must be a boolean", code="INVALID_PARAMS")
+        if fv.enum_set is not None and val not in fv.enum_set:
+            raise GateError(f"Parameter '{key}' must be one of {fv.enum_raw}", code="INVALID_PARAMS")
+        return
+    if tag == _T_NUM:
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
             raise GateError(f"Parameter '{key}' must be a finite number", code="INVALID_PARAMS")
-    elif expected_type == "array":
+        if fv.minimum is not None and val < fv.minimum:
+            raise GateError(f"Parameter '{key}' must be >= {fv.minimum}", code="INVALID_PARAMS")
+        if fv.maximum is not None and val > fv.maximum:
+            raise GateError(f"Parameter '{key}' must be <= {fv.maximum}", code="INVALID_PARAMS")
+        if fv.enum_set is not None and val not in fv.enum_set:
+            raise GateError(f"Parameter '{key}' must be one of {fv.enum_raw}", code="INVALID_PARAMS")
+        return
+    if tag == _T_ARR:
         if not isinstance(val, list):
             raise GateError(f"Parameter '{key}' must be an array", code="INVALID_PARAMS")
-        item_schema = schema.get("items", {})
-        allowed = item_schema.get("type")
-        for idx, item in enumerate(val):
-            if allowed == "object" and not isinstance(item, dict):
-                raise GateError(f"Parameter '{key}[{idx}]' must be an object", code="INVALID_PARAMS")
-            elif allowed == "string" and not isinstance(item, str):
-                raise GateError(f"Parameter '{key}[{idx}]' must be a string", code="INVALID_PARAMS")
-            elif isinstance(allowed, list):
-                valid_obj = "object" in allowed and isinstance(item, dict)
-                valid_str = "string" in allowed and isinstance(item, str)
-                if not (valid_obj or valid_str):
+        item_mode = fv.item_mode
+        if item_mode == _ITEM_OBJECT:
+            for idx, item in enumerate(val):
+                if not isinstance(item, dict):
+                    raise GateError(f"Parameter '{key}[{idx}]' must be an object", code="INVALID_PARAMS")
+        elif item_mode == _ITEM_STRING:
+            for idx, item in enumerate(val):
+                if not isinstance(item, str):
+                    raise GateError(f"Parameter '{key}[{idx}]' must be a string", code="INVALID_PARAMS")
+        elif item_mode == _ITEM_OBJECT_OR_STRING:
+            for idx, item in enumerate(val):
+                if not isinstance(item, (dict, str)):
                     raise GateError(
                         f"Parameter '{key}[{idx}]' must be an object or string",
                         code="INVALID_PARAMS",
                     )
-    elif expected_type == "object":
+    elif tag == _T_OBJ:
         if not isinstance(val, dict):
             raise GateError(f"Parameter '{key}' must be an object", code="INVALID_PARAMS")
 
-    if "enum" in schema and val not in schema["enum"]:
+    if fv.enum_set is not None and val not in fv.enum_set:
         raise GateError(
-            f"Parameter '{key}' must be one of {schema['enum']}",
+            f"Parameter '{key}' must be one of {fv.enum_raw}",
             code="INVALID_PARAMS",
         )
-    if "minimum" in schema and isinstance(val, (int, float)) and not isinstance(val, bool):
-        if val < schema["minimum"]:
+    if fv.minimum is not None and isinstance(val, (int, float)) and not isinstance(val, bool):
+        if val < fv.minimum:
             raise GateError(
-                f"Parameter '{key}' must be >= {schema['minimum']}",
+                f"Parameter '{key}' must be >= {fv.minimum}",
                 code="INVALID_PARAMS",
             )
-    if "maximum" in schema and isinstance(val, (int, float)) and not isinstance(val, bool):
-        if val > schema["maximum"]:
+    if fv.maximum is not None and isinstance(val, (int, float)) and not isinstance(val, bool):
+        if val > fv.maximum:
             raise GateError(
-                f"Parameter '{key}' must be <= {schema['maximum']}",
+                f"Parameter '{key}' must be <= {fv.maximum}",
                 code="INVALID_PARAMS",
             )
+
+
+def _check_value_type(key: str, val: Any, schema: dict[str, Any]) -> None:
+    _validate_field(key, val, _compile_field_validator(schema))
+
+
+def _validate_tool_args_dict(tool_name: str, args: Any) -> dict[str, Any]:
+    """Validate tool arguments against the precompiled Actor schema without copying."""
+    validator = _TOOL_VALIDATORS.get(tool_name)
+    if validator is None:
+        raise GateError(f"Unknown tool: {tool_name}", code="UNKNOWN_TOOL")
+
+    if args is None:
+        checked: dict[str, Any] = {}
+    elif isinstance(args, dict):
+        checked = args
+    else:
+        raise GateError("Tool arguments must be a JSON object", code="INVALID_PARAMS")
+
+    if checked:
+        fields = validator.fields
+        for key, val in checked.items():
+            fv = fields.get(key)
+            if fv is None:
+                unknown = sorted(checked.keys() - validator.valid_keys)
+                raise GateError(
+                    f"Unknown parameter(s) for {tool_name}: {', '.join(unknown)}",
+                    code="INVALID_PARAMS",
+                )
+            _validate_field(key, val, fv)
+
+        for req_key in validator.required:
+            if req_key not in checked:
+                raise GateError(
+                    f"Missing required parameter '{req_key}' for {tool_name}",
+                    code="INVALID_PARAMS",
+                )
+    elif validator.required:
+        raise GateError(
+            f"Missing required parameter '{validator.required[0]}' for {tool_name}",
+            code="INVALID_PARAMS",
+        )
+
+    # Cross-field constraints matching the underlying Apify Actors
+    cross_mode = validator.cross_check_mode
+    if cross_mode == _CROSS_LEAD_TRIAGE:
+        if checked:
+            min_b = float(checked.get("minBudgetEur", 50))
+            max_b = float(checked.get("maxBudgetEur", 250000))
+            if max_b < min_b:
+                raise GateError("maxBudgetEur must be >= minBudgetEur", code="INVALID_PARAMS")
+    elif cross_mode == _CROSS_ECOMMERCE_SIEVE:
+        if checked:
+            fee = float(checked.get("marketplaceFeePct", 12.0))
+            res = float(checked.get("returnReservePct", 4.0))
+            if fee + res >= 100.0:
+                raise GateError(
+                    "marketplaceFeePct + returnReservePct must be < 100",
+                    code="INVALID_PARAMS",
+                )
+    elif cross_mode == _CROSS_RAG_GATE:
+        if checked:
+            q = checked.get("question", "")
+            a = checked.get("answer", "")
+            if bool(q.strip()) != bool(a.strip()):
+                raise GateError(
+                    "question and answer must both be provided together for single-case evaluation",
+                    code="INVALID_PARAMS",
+                )
+
+    return checked
 
 
 def validate_tool_arguments(tool_name: str, arguments: Any) -> dict[str, Any]:
     """Validate tool arguments strictly against the Actor's JSON Schema."""
-    spec = TOOLS_BY_NAME.get(tool_name)
-    if spec is None:
-        raise GateError(f"Unknown tool: {tool_name}", code="UNKNOWN_TOOL")
-
-    if arguments is None:
-        args: dict[str, Any] = {}
-    elif isinstance(arguments, dict):
-        args = dict(arguments)
-    else:
-        raise GateError("Tool arguments must be a JSON object", code="INVALID_PARAMS")
-
-    properties = spec.input_schema["properties"]
-    unknown = sorted(set(args) - set(properties))
-    if unknown:
-        raise GateError(
-            f"Unknown parameter(s) for {tool_name}: {', '.join(unknown)}",
-            code="INVALID_PARAMS",
-        )
-
-    for req_key in spec.required:
-        if req_key not in args:
-            raise GateError(
-                f"Missing required parameter '{req_key}' for {tool_name}",
-                code="INVALID_PARAMS",
-            )
-
-    for key, val in args.items():
-        _check_value_type(key, val, properties[key])
-
-    # Cross-field constraints matching the underlying Apify Actors
-    if tool_name == "b2b_lead_triage_gdpr_gate":
-        min_b = float(args.get("minBudgetEur", 50))
-        max_b = float(args.get("maxBudgetEur", 250000))
-        if max_b < min_b:
-            raise GateError("maxBudgetEur must be >= minBudgetEur", code="INVALID_PARAMS")
-    elif tool_name == "ecommerce_tukey_margin_sieve":
-        fee = float(args.get("marketplaceFeePct", 12.0))
-        res = float(args.get("returnReservePct", 4.0))
-        if fee + res >= 100.0:
-            raise GateError(
-                "marketplaceFeePct + returnReservePct must be < 100",
-                code="INVALID_PARAMS",
-            )
-    elif tool_name == "rag_citation_hallucination_gate":
-        q = args.get("question", "")
-        a = args.get("answer", "")
-        if bool(q.strip()) != bool(a.strip()):
-            raise GateError(
-                "question and answer must both be provided together for single-case evaluation",
-                code="INVALID_PARAMS",
-            )
-
-    return args
+    return _validate_tool_args_dict(tool_name, arguments)

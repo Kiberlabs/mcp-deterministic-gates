@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import argparse
+from functools import lru_cache
 import json
 import logging
 import sys
 from typing import Any, TextIO
 
-from mcp_deterministic_gates.client import ApifyGateClient
-from mcp_deterministic_gates.models import GateError
+from mcp_deterministic_gates.client import ApifyGateClient, _offline_demo_items
+from mcp_deterministic_gates.models import GateError, GateRunResult
 from mcp_deterministic_gates.tools import (
     DEMO_DEFAULT_ARGUMENTS,
     TOOL_DEFINITIONS,
     TOOLS_BY_NAME,
+    _validate_tool_args_dict,
 )
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -26,6 +28,65 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 
 logger = logging.getLogger("mcp_deterministic_gates")
+
+_JSON_LOADS = json.loads
+_COMPACT_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
+_COMPACT_ENCODE = _COMPACT_ENCODER.encode
+_MISSING = object()
+
+_INITIALIZE_RESULT_JSON = _COMPACT_ENCODE(
+    {
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {"tools": {"listChanged": False}},
+        "serverInfo": {
+            "name": SERVER_NAME,
+            "version": SERVER_VERSION,
+        },
+    }
+)
+_TOOLS_LIST_RESULT_JSON = _COMPACT_ENCODE({"tools": TOOL_DEFINITIONS})
+_LIST_TOOLS_CLI_JSON = _TOOLS_LIST_RESULT_JSON + "\n"
+_EMPTY_RESULT_JSON = "{}"
+
+
+@lru_cache(maxsize=64)
+def _offline_demo_text_pair(tool_name: str, arg1: str, arg2: str) -> tuple[str, str]:
+    spec = TOOLS_BY_NAME[tool_name]
+    args: dict[str, Any] = {}
+    if tool_name == "spain_eu_b2b_tenders":
+        args = {"country": arg1, "query": arg2}
+    elif tool_name == "rag_citation_hallucination_gate":
+        args = {"suiteName": arg1}
+    res = GateRunResult(
+        tool_name=tool_name,
+        actor_id=spec.actor_id,
+        mode="offline_demo",
+        items=_offline_demo_items(tool_name, args),
+        endpoint_url="offline://demo",
+    )
+    raw_text = _COMPACT_ENCODE(res.to_dict())
+    return raw_text, _COMPACT_ENCODE(raw_text)
+
+
+def _offline_demo_cache_key(tool_name: str, args: dict[str, Any]) -> tuple[str, str, str] | None:
+    if tool_name == "spain_eu_b2b_tenders":
+        country = args.get("country", "ESP")
+        query = args.get("query", "software")
+        if len(query) <= 128:
+            return (tool_name, country, query)
+        return None
+    if tool_name == "rag_citation_hallucination_gate":
+        suite = args.get("suiteName", "rag-eval-suite")
+        if len(suite) <= 128:
+            return (tool_name, suite, "")
+        return None
+    if tool_name in (
+        "eu_invoice_verifactu_gate",
+        "b2b_lead_triage_gdpr_gate",
+        "ecommerce_tukey_margin_sieve",
+    ):
+        return (tool_name, "", "")
+    return None
 
 
 def _configure_stderr_logging() -> None:
@@ -69,22 +130,26 @@ def _is_valid_id(val: Any) -> bool:
 class MCPServer:
     """Stateless NDJSON MCP server handling JSON-RPC 2.0 requests."""
 
+    __slots__ = ("client",)
+
     def __init__(self, client: ApifyGateClient | None = None) -> None:
         self.client = client if client is not None else ApifyGateClient()
 
     def handle_line(self, raw_line: str) -> dict[str, Any] | None:
         """Process one NDJSON line and return a JSON-RPC response dict, or None for notifications."""
         try:
-            payload = json.loads(raw_line)
+            payload = _JSON_LOADS(raw_line)
         except json.JSONDecodeError as exc:
             return _jsonrpc_error(None, PARSE_ERROR, f"Parse error: {exc.msg}")
 
         if not isinstance(payload, dict):
             return _jsonrpc_error(None, INVALID_REQUEST, "Invalid Request: expected JSON object")
 
-        has_id = "id" in payload
-        req_id = payload.get("id")
-        if has_id and not _is_valid_id(req_id):
+        req_id = payload.get("id", _MISSING)
+        has_id = req_id is not _MISSING
+        if not has_id:
+            req_id = None
+        elif not _is_valid_id(req_id):
             return _jsonrpc_error(
                 None,
                 INVALID_REQUEST,
@@ -102,8 +167,10 @@ class MCPServer:
                 return None
             return _jsonrpc_error(req_id, INVALID_REQUEST, "Invalid Request: 'method' must be a non-empty string")
 
-        params = payload.get("params")
-        if "params" in payload and params is not None and not isinstance(params, dict):
+        params = payload.get("params", _MISSING)
+        if params is _MISSING:
+            params = None
+        elif params is not None and not isinstance(params, dict):
             if not has_id:
                 return None
             return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params: expected JSON object")
@@ -115,6 +182,9 @@ class MCPServer:
             return None
 
         assert req_id is not None  # preserved even when req_id == 0 or req_id == ""
+
+        if method == "tools/call":
+            return self._handle_tools_call(req_id, params)
 
         if method == "initialize":
             return _jsonrpc_result(
@@ -138,9 +208,6 @@ class MCPServer:
         if method == "tools/list":
             return _jsonrpc_result(req_id, {"tools": TOOL_DEFINITIONS})
 
-        if method == "tools/call":
-            return self._handle_tools_call(req_id, params)
-
         return _jsonrpc_error(req_id, METHOD_NOT_FOUND, f"Method not found: {method}")
 
     def _handle_tools_call(
@@ -163,7 +230,27 @@ class MCPServer:
             return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params: 'arguments' must be an object")
 
         try:
-            result = self.client.run_tool(tool_name, arguments or {})
+            client = self.client
+            if (
+                type(client) is ApifyGateClient
+                and type(client).run_tool is ApifyGateClient.run_tool
+                and (client._explicit_offline_demo if client._explicit_offline_demo is not None else client.is_offline_demo())
+            ):
+                validated = _validate_tool_args_dict(tool_name, arguments or {})
+                if validated:
+                    client._validate_endpoint_overrides(validated)
+                cache_key = _offline_demo_cache_key(tool_name, validated)
+                if cache_key is not None:
+                    raw_text, _ = _offline_demo_text_pair(*cache_key)
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": raw_text}],
+                            "isError": False,
+                        },
+                    }
+            result = client.run_tool(tool_name, arguments or {})
         except GateError as exc:
             if exc.code in ("INVALID_PARAMS", "UNKNOWN_TOOL"):
                 return _jsonrpc_error(req_id, INVALID_PARAMS, exc.message, data=exc.to_dict())
@@ -173,7 +260,7 @@ class MCPServer:
                     "content": [
                         {
                             "type": "text",
-                            "text": json.dumps(exc.to_dict(), ensure_ascii=False),
+                            "text": _COMPACT_ENCODE(exc.to_dict()),
                         }
                     ],
                     "isError": True,
@@ -186,12 +273,132 @@ class MCPServer:
                 "content": [
                     {
                         "type": "text",
-                        "text": json.dumps(result.to_dict(), ensure_ascii=False),
+                        "text": _COMPACT_ENCODE(result.to_dict()),
                     }
                 ],
                 "isError": False,
             },
         )
+
+    def _handle_line_ndjson(self, raw_line: str) -> str | None:
+        """Fast NDJSON framing path avoiding wrapper dict allocations and static re-serialization."""
+        try:
+            payload = _JSON_LOADS(raw_line)
+        except json.JSONDecodeError as exc:
+            return _COMPACT_ENCODE(_jsonrpc_error(None, PARSE_ERROR, f"Parse error: {exc.msg}")) + "\n"
+
+        if not isinstance(payload, dict):
+            return _COMPACT_ENCODE(_jsonrpc_error(None, INVALID_REQUEST, "Invalid Request: expected JSON object")) + "\n"
+
+        req_id = payload.get("id", _MISSING)
+        has_id = req_id is not _MISSING
+        if not has_id:
+            req_id = None
+        elif not _is_valid_id(req_id):
+            return (
+                _COMPACT_ENCODE(
+                    _jsonrpc_error(None, INVALID_REQUEST, "Invalid Request: 'id' must be a string or number")
+                )
+                + "\n"
+            )
+
+        if payload.get("jsonrpc") != "2.0":
+            if not has_id:
+                return None
+            return (
+                _COMPACT_ENCODE(_jsonrpc_error(req_id, INVALID_REQUEST, "Invalid Request: 'jsonrpc' must be '2.0'"))
+                + "\n"
+            )
+
+        method = payload.get("method")
+        if not isinstance(method, str) or not method:
+            if not has_id:
+                return None
+            return (
+                _COMPACT_ENCODE(
+                    _jsonrpc_error(req_id, INVALID_REQUEST, "Invalid Request: 'method' must be a non-empty string")
+                )
+                + "\n"
+            )
+
+        params = payload.get("params", _MISSING)
+        if params is _MISSING:
+            params = None
+        elif params is not None and not isinstance(params, dict):
+            if not has_id:
+                return None
+            return _COMPACT_ENCODE(_jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params: expected JSON object")) + "\n"
+
+        if not has_id:
+            if method not in ("notifications/initialized", "notifications/cancelled"):
+                logger.debug("Ignoring unknown notification: %s", method)
+            return None
+
+        encoded_id = _COMPACT_ENCODE(req_id)
+
+        if method == "tools/call":
+            if not isinstance(params, dict):
+                return (
+                    _COMPACT_ENCODE(
+                        _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params: 'params' object is required")
+                    )
+                    + "\n"
+                )
+            tool_name = params.get("name")
+            if not isinstance(tool_name, str) or not tool_name:
+                return (
+                    _COMPACT_ENCODE(
+                        _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params: 'name' must be a non-empty string")
+                    )
+                    + "\n"
+                )
+            if tool_name not in TOOLS_BY_NAME:
+                return _COMPACT_ENCODE(_jsonrpc_error(req_id, INVALID_PARAMS, f"Unknown tool: {tool_name}")) + "\n"
+            arguments = params.get("arguments", {})
+            if arguments is not None and not isinstance(arguments, dict):
+                return (
+                    _COMPACT_ENCODE(
+                        _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params: 'arguments' must be an object")
+                    )
+                    + "\n"
+                )
+            try:
+                client = self.client
+                if (
+                    type(client) is ApifyGateClient
+                    and type(client).run_tool is ApifyGateClient.run_tool
+                    and (client._explicit_offline_demo if client._explicit_offline_demo is not None else client.is_offline_demo())
+                ):
+                    validated = _validate_tool_args_dict(tool_name, arguments or {})
+                    if validated:
+                        client._validate_endpoint_overrides(validated)
+                    cache_key = _offline_demo_cache_key(tool_name, validated)
+                    if cache_key is not None:
+                        _, escaped_inner = _offline_demo_text_pair(*cache_key)
+                        return f'{{"jsonrpc":"2.0","id":{encoded_id},"result":{{"content":[{{"type":"text","text":{escaped_inner}}}],"isError":false}}}}\n'
+                result = client.run_tool(tool_name, arguments or {})
+            except GateError as exc:
+                if exc.code in ("INVALID_PARAMS", "UNKNOWN_TOOL"):
+                    return (
+                        _COMPACT_ENCODE(_jsonrpc_error(req_id, INVALID_PARAMS, exc.message, data=exc.to_dict()))
+                        + "\n"
+                    )
+                inner = _COMPACT_ENCODE(_COMPACT_ENCODE(exc.to_dict()))
+                return f'{{"jsonrpc":"2.0","id":{encoded_id},"result":{{"content":[{{"type":"text","text":{inner}}}],"isError":true}}}}\n'
+
+            inner = _COMPACT_ENCODE(_COMPACT_ENCODE(result.to_dict()))
+            return f'{{"jsonrpc":"2.0","id":{encoded_id},"result":{{"content":[{{"type":"text","text":{inner}}}],"isError":false}}}}\n'
+
+        if method == "ping" or method == "notifications/initialized":
+            return f'{{"jsonrpc":"2.0","id":{encoded_id},"result":{_EMPTY_RESULT_JSON}}}\n'
+
+        if method == "initialize":
+            return f'{{"jsonrpc":"2.0","id":{encoded_id},"result":{_INITIALIZE_RESULT_JSON}}}\n'
+
+        if method == "tools/list":
+            return f'{{"jsonrpc":"2.0","id":{encoded_id},"result":{_TOOLS_LIST_RESULT_JSON}}}\n'
+
+        return _COMPACT_ENCODE(_jsonrpc_error(req_id, METHOD_NOT_FOUND, f"Method not found: {method}")) + "\n"
 
     def serve_stdio(
         self,
@@ -204,15 +411,29 @@ class MCPServer:
         _reconfigure_utf8(in_stream)
         _reconfigure_utf8(out_stream)
 
-        for raw_line in in_stream:
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            response = self.handle_line(stripped)
-            if response is None:
-                continue
-            out_stream.write(json.dumps(response, separators=(",", ":"), ensure_ascii=False) + "\n")
-            out_stream.flush()
+        fast_dispatch = type(self).handle_line is MCPServer.handle_line
+        write = out_stream.write
+        flush = out_stream.flush
+
+        if fast_dispatch:
+            handle_ndjson = self._handle_line_ndjson
+            for raw_line in in_stream:
+                if not raw_line or raw_line.isspace():
+                    continue
+                encoded = handle_ndjson(raw_line)
+                if encoded is not None:
+                    write(encoded)
+                    flush()
+        else:
+            for raw_line in in_stream:
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                response = self.handle_line(stripped)
+                if response is None:
+                    continue
+                write(_COMPACT_ENCODE(response) + "\n")
+                flush()
         return 0
 
 
@@ -256,7 +477,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.list_tools:
-        sys.stdout.write(json.dumps({"tools": TOOL_DEFINITIONS}, indent=2, ensure_ascii=False) + "\n")
+        sys.stdout.write(_LIST_TOOLS_CLI_JSON)
         sys.stdout.flush()
         return 0
 
@@ -266,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if args.input_json.strip():
             try:
-                tool_args = json.loads(args.input_json)
+                tool_args = _JSON_LOADS(args.input_json)
             except json.JSONDecodeError as exc:
                 sys.stderr.write(f"Invalid --input-json: {exc.msg}\n")
                 return 2
@@ -277,10 +498,10 @@ def main(argv: list[str] | None = None) -> int:
             client = ApifyGateClient(offline_demo=True)
             result = client.run_tool(args.demo, tool_args)
         except GateError as exc:
-            sys.stderr.write(json.dumps(exc.to_dict(), ensure_ascii=False) + "\n")
+            sys.stderr.write(_COMPACT_ENCODE(exc.to_dict()) + "\n")
             return 1
 
-        sys.stdout.write(json.dumps(result.to_dict(), indent=2, ensure_ascii=False) + "\n")
+        sys.stdout.write(_COMPACT_ENCODE(result.to_dict()) + "\n")
         sys.stdout.flush()
         return 0
 

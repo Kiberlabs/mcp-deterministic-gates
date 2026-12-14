@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import json
 import os
 import re
@@ -12,10 +13,12 @@ import urllib.request
 from typing import Any
 
 from mcp_deterministic_gates.models import GateError, GateRunResult, validate_https_url
-from mcp_deterministic_gates.tools import TOOLS_BY_NAME, validate_tool_arguments
+from mcp_deterministic_gates.tools import TOOLS_BY_NAME, _validate_tool_args_dict, validate_tool_arguments
 
 DEFAULT_APIFY_BASE_URL = "https://api.apify.com"
 _ACTOR_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_COMPACT_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
+_COMPACT_ENCODE = _COMPACT_ENCODER.encode
 
 
 class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -54,6 +57,43 @@ _SAFE_OPENER = urllib.request.build_opener(_SSRFRedirectHandler())
 _STDLIB_URLOPEN = urllib.request.urlopen
 
 
+@lru_cache(maxsize=128)
+def _normalize_actor_id_cached(cleaned: str) -> str:
+    if "/" in cleaned:
+        seg0, _, seg1 = cleaned.partition("/")
+        if "/" in seg1 or "~" in cleaned:
+            raise GateError(f"Invalid actor_id format: {cleaned}", code="INVALID_ACTOR_ID")
+        if (
+            seg0 in (".", "..")
+            or seg1 in (".", "..")
+            or ".." in seg0
+            or ".." in seg1
+            or not _ACTOR_SEGMENT_RE.match(seg0)
+            or not _ACTOR_SEGMENT_RE.match(seg1)
+        ):
+            raise GateError(f"Invalid actor_id segment: {cleaned}", code="INVALID_ACTOR_ID")
+        return f"{seg0}~{seg1}"
+
+    if "~" in cleaned:
+        seg0, _, seg1 = cleaned.partition("~")
+        if "~" in seg1:
+            raise GateError(f"Invalid actor_id format: {cleaned}", code="INVALID_ACTOR_ID")
+        if (
+            seg0 in (".", "..")
+            or seg1 in (".", "..")
+            or ".." in seg0
+            or ".." in seg1
+            or not _ACTOR_SEGMENT_RE.match(seg0)
+            or not _ACTOR_SEGMENT_RE.match(seg1)
+        ):
+            raise GateError(f"Invalid actor_id segment: {cleaned}", code="INVALID_ACTOR_ID")
+        return cleaned
+
+    if cleaned in (".", "..") or ".." in cleaned or not _ACTOR_SEGMENT_RE.match(cleaned):
+        raise GateError(f"Invalid actor_id segment: {cleaned}", code="INVALID_ACTOR_ID")
+    return cleaned
+
+
 def normalize_actor_id(actor_id: str) -> str:
     """Normalize an Apify Actor identifier (`user/actor` -> `user~actor`) safely."""
     if not isinstance(actor_id, str):
@@ -61,22 +101,23 @@ def normalize_actor_id(actor_id: str) -> str:
     cleaned = actor_id.strip()
     if not cleaned:
         raise GateError("actor_id cannot be empty", code="INVALID_ACTOR_ID")
+    if len(cleaned) <= 256:
+        return _normalize_actor_id_cached(cleaned)
+    return _normalize_actor_id_cached.__wrapped__(cleaned)
 
-    if "/" in cleaned:
-        parts = cleaned.split("/")
-        if len(parts) != 2:
-            raise GateError(f"Invalid actor_id format: {actor_id}", code="INVALID_ACTOR_ID")
-        normalized = f"{parts[0]}~{parts[1]}"
-    else:
-        normalized = cleaned
 
-    segments = normalized.split("~")
-    if len(segments) not in (1, 2):
-        raise GateError(f"Invalid actor_id format: {actor_id}", code="INVALID_ACTOR_ID")
-    for seg in segments:
-        if seg in (".", "..") or ".." in seg or not _ACTOR_SEGMENT_RE.match(seg):
-            raise GateError(f"Invalid actor_id segment: {actor_id}", code="INVALID_ACTOR_ID")
-    return normalized
+@lru_cache(maxsize=128)
+def _build_run_url_cached(
+    base_url: str,
+    actor_id: str,
+    timeout_seconds: int,
+    memory_mbytes: int,
+) -> str:
+    normalized = normalize_actor_id(actor_id)
+    return (
+        f"{base_url}/v2/acts/{normalized}/run-sync-get-dataset-items"
+        f"?timeout={timeout_seconds}&memory={memory_mbytes}"
+    )
 
 
 def _offline_demo_items(tool_name: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
@@ -226,6 +267,15 @@ def _offline_demo_items(tool_name: str, arguments: dict[str, Any]) -> list[dict[
 class ApifyGateClient:
     """Typed stdlib client for executing KiberLabs deterministic Apify Actors."""
 
+    __slots__ = (
+        "base_url",
+        "timeout_seconds",
+        "memory_mbytes",
+        "_explicit_token",
+        "_explicit_offline_demo",
+        "_opener",
+    )
+
     def __init__(
         self,
         *,
@@ -265,18 +315,16 @@ class ApifyGateClient:
         return token
 
     def build_run_url(self, actor_id: str) -> str:
-        normalized = normalize_actor_id(actor_id)
-        return (
-            f"{self.base_url}/v2/acts/{normalized}/run-sync-get-dataset-items"
-            f"?timeout={self.timeout_seconds}&memory={self.memory_mbytes}"
-        )
+        return _build_run_url_cached(self.base_url, actor_id, self.timeout_seconds, self.memory_mbytes)
 
     @staticmethod
     def _validate_endpoint_overrides(arguments: dict[str, Any]) -> None:
-        for field_name in ("customEndpointUrl", "sourceEndpointUrl"):
-            val = arguments.get(field_name)
-            if isinstance(val, str) and val.strip():
-                validate_https_url(val, field_name=field_name)
+        val = arguments.get("customEndpointUrl")
+        if isinstance(val, str) and val.strip():
+            validate_https_url(val, field_name="customEndpointUrl")
+        val2 = arguments.get("sourceEndpointUrl")
+        if isinstance(val2, str) and val2.strip():
+            validate_https_url(val2, field_name="sourceEndpointUrl")
 
     def run_tool(self, tool_name: str, arguments: dict[str, Any] | None = None) -> GateRunResult:
         """Validate arguments + SSRF overrides and execute the target Apify Actor."""
@@ -284,8 +332,9 @@ class ApifyGateClient:
         if spec is None:
             raise GateError(f"Unknown tool: {tool_name}", code="UNKNOWN_TOOL")
 
-        validated_args = validate_tool_arguments(tool_name, arguments)
-        self._validate_endpoint_overrides(validated_args)
+        validated_args = _validate_tool_args_dict(tool_name, arguments)
+        if validated_args:
+            self._validate_endpoint_overrides(validated_args)
 
         if self.is_offline_demo():
             return GateRunResult(
@@ -298,7 +347,7 @@ class ApifyGateClient:
 
         token = self._resolve_token()
         endpoint_url = self.build_run_url(spec.actor_id)
-        payload_bytes = json.dumps(validated_args, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        payload_bytes = _COMPACT_ENCODE(validated_args).encode("utf-8")
 
         request = urllib.request.Request(
             endpoint_url,

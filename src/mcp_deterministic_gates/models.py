@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from functools import lru_cache
 import ipaddress
 import re
 import socket
-from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -31,11 +32,14 @@ _BLOCKED_HOST_SUFFIXES = (
     ".intranet",
     ".corp",
 )
-_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_CGNAT_MASK = 0xFFC00000
+_CGNAT_PREFIX = 0x64400000
 
 
 class GateError(Exception):
     """Structured error raised by SSRF guards, schema validation, or Apify calls."""
+
+    __slots__ = ("message", "code", "status_code")
 
     def __init__(
         self,
@@ -93,6 +97,7 @@ class GateRunResult:
         }
 
 
+@lru_cache(maxsize=256)
 def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Return True iff the IP address is globally routable and non-internal."""
     if isinstance(ip, ipaddress.IPv6Address):
@@ -105,7 +110,7 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
             if not _is_public_ip(client) or not _is_public_ip(server):
                 return False
     else:
-        if ip in _CGNAT_NET:
+        if (int(ip) & _CGNAT_MASK) == _CGNAT_PREFIX:
             return False
 
     return bool(
@@ -119,23 +124,30 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     )
 
 
+@lru_cache(maxsize=256)
 def _is_obfuscated_ip_host(host: str) -> bool:
     """Detect decimal integer, hex, octal, or shorthand IPv4 hostnames."""
+    if not host or (not ("0" <= host[0] <= "9") and (host.isascii() or not host[0].isdigit())):
+        return False
     parts = host.split(".")
-    if not 1 <= len(parts) <= 4:
+    n_parts = len(parts)
+    if not 1 <= n_parts <= 4:
         return False
 
-    parsed_parts: list[int] = []
     has_non_decimal = False
+    has_over_255 = False
     for part in parts:
         if not part:
             return False
-        lower = part.lower()
+        first = part[0]
+        if not ("0" <= first <= "9") and (part.isascii() or not first.isdigit()):
+            return False
+        lower = part if part.islower() else part.lower()
         try:
             if lower.startswith("0x"):
                 val = int(lower, 16)
                 has_non_decimal = True
-            elif len(lower) > 1 and lower.startswith("0"):
+            elif len(lower) > 1 and first == "0":
                 val = int(lower, 8)
                 has_non_decimal = True
             elif lower.isdigit():
@@ -146,11 +158,121 @@ def _is_obfuscated_ip_host(host: str) -> bool:
             return False
         if val < 0:
             return False
-        parsed_parts.append(val)
+        if val > 255:
+            has_over_255 = True
 
-    if len(parts) < 4 or has_non_decimal:
+    return n_parts < 4 or has_non_decimal or has_over_255
+
+
+@lru_cache(maxsize=256)
+def _validate_url_static(cleaned: str) -> tuple[str, int | None, bool, str | None, str | None]:
+    """Pure deterministic URL/SSRF lexical and IP-literal validation (never caches DNS)."""
+    if _CONTROL_OR_SPACE_RE.search(cleaned):
+        return (
+            "",
+            None,
+            False,
+            "SSRF_INVALID_URL",
+            "contains invalid control characters, whitespace, or exceeds length limit",
+        )
+
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme
+    if scheme != "https" and scheme.lower() != "https":
+        return ("", None, False, "SSRF_SCHEME_BLOCKED", "must use the https:// scheme")
+    netloc = parsed.netloc
+    if "@" in netloc or parsed.username is not None or parsed.password is not None:
+        return ("", None, False, "SSRF_CREDENTIALS_BLOCKED", "must not contain embedded credentials")
+
+    if "[" not in netloc and ":" not in netloc:
+        port = None
+        raw_host = netloc
+    else:
+        try:
+            port = parsed.port
+        except ValueError:
+            return ("", None, False, "SSRF_INVALID_URL", "specifies an invalid port")
+
+        if port is None:
+            after_bracket = netloc.rsplit("]", 1)[-1]
+            if ":" in after_bracket:
+                return ("", None, False, "SSRF_INVALID_URL", "specifies an empty port")
+        elif not (1 <= port <= 65535):
+            return ("", None, False, "SSRF_INVALID_URL", f"specifies an out-of-range port: {port}")
+
+        raw_host = parsed.hostname
+
+    if not raw_host:
+        return ("", None, False, "SSRF_INVALID_URL", "is missing a valid hostname")
+    if "%" in raw_host:
+        return ("", None, False, "SSRF_PRIVATE_HOST_BLOCKED", "must not contain an IPv6 zone identifier")
+
+    host = raw_host.rstrip(".") if raw_host.endswith(".") else raw_host
+    if not host:
+        return ("", None, False, "SSRF_INVALID_URL", "is missing a valid hostname")
+    if not host.islower():
+        host = host.lower()
+
+    if host in _BLOCKED_EXACT_HOSTS or host.endswith(_BLOCKED_HOST_SUFFIXES):
+        return (
+            "",
+            None,
+            False,
+            "SSRF_PRIVATE_HOST_BLOCKED",
+            f"targets a blocked internal or metadata hostname: {host}",
+        )
+
+    # Fast-path for standard DNS hostnames: cannot be obfuscated IPv4 or direct IP literal.
+    if ":" not in host and not ("0" <= host[0] <= "9") and (host.isascii() or not host[0].isdigit()):
+        if "." not in host:
+            return (
+                "",
+                None,
+                False,
+                "SSRF_PRIVATE_HOST_BLOCKED",
+                f"must use a fully qualified public domain name: {host}",
+            )
+        return (host, port, False, None, None)
+
+    if _is_obfuscated_ip_host(host):
+        return (
+            "",
+            None,
+            False,
+            "SSRF_OBFUSCATED_IP_BLOCKED",
+            f"uses an obfuscated or shorthand IP hostname: {host}",
+        )
+
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if not _is_public_ip(ip_literal):
+            return ("", None, False, "SSRF_PRIVATE_IP_BLOCKED", f"targets a non-public IP address: {host}")
+        return (host, port, True, None, None)
+
+    if "." not in host:
+        return (
+            "",
+            None,
+            False,
+            "SSRF_PRIVATE_HOST_BLOCKED",
+            f"must use a fully qualified public domain name: {host}",
+        )
+
+    return (host, port, False, None, None)
+
+
+@lru_cache(maxsize=256)
+def _is_public_ip_str(ip_str: str) -> bool:
+    """Return True iff ip_str parses as a globally routable IP (or non-IP fallback)."""
+    try:
+        resolved_ip = ipaddress.ip_address(ip_str)
+    except ValueError:
         return True
-    return any(val > 255 for val in parsed_parts)
+    return _is_public_ip(resolved_ip)
 
 
 def validate_https_url(url: str, *, field_name: str = "url") -> str:
@@ -166,90 +288,20 @@ def validate_https_url(url: str, *, field_name: str = "url") -> str:
     cleaned = url.strip()
     if not cleaned:
         raise GateError(f"{field_name} cannot be empty", code="SSRF_INVALID_URL")
-    if len(cleaned) > 2048 or _CONTROL_OR_SPACE_RE.search(cleaned):
+    if len(cleaned) > 2048:
         raise GateError(
             f"{field_name} contains invalid control characters, whitespace, or exceeds length limit",
             code="SSRF_INVALID_URL",
         )
 
-    parsed = urlsplit(cleaned)
-    if parsed.scheme.lower() != "https":
-        raise GateError(
-            f"{field_name} must use the https:// scheme",
-            code="SSRF_SCHEME_BLOCKED",
-        )
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        raise GateError(
-            f"{field_name} must not contain embedded credentials",
-            code="SSRF_CREDENTIALS_BLOCKED",
-        )
+    host, port, is_ip_literal, err_code, err_suffix = _validate_url_static(cleaned)
+    if err_code is not None:
+        raise GateError(f"{field_name} {err_suffix}", code=err_code)
 
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise GateError(
-            f"{field_name} specifies an invalid port",
-            code="SSRF_INVALID_URL",
-        ) from exc
-
-    after_bracket = parsed.netloc.rsplit("]", 1)[-1]
-    if port is None and ":" in after_bracket:
-        raise GateError(
-            f"{field_name} specifies an empty port",
-            code="SSRF_INVALID_URL",
-        )
-    if port is not None and not (1 <= port <= 65535):
-        raise GateError(
-            f"{field_name} specifies an out-of-range port: {port}",
-            code="SSRF_INVALID_URL",
-        )
-
-    raw_host = parsed.hostname
-    if not raw_host:
-        raise GateError(f"{field_name} is missing a valid hostname", code="SSRF_INVALID_URL")
-    if "%" in raw_host:
-        raise GateError(
-            f"{field_name} must not contain an IPv6 zone identifier",
-            code="SSRF_PRIVATE_HOST_BLOCKED",
-        )
-
-    host = raw_host.rstrip(".").lower()
-    if not host:
-        raise GateError(f"{field_name} is missing a valid hostname", code="SSRF_INVALID_URL")
-
-    if host in _BLOCKED_EXACT_HOSTS or host.endswith(_BLOCKED_HOST_SUFFIXES):
-        raise GateError(
-            f"{field_name} targets a blocked internal or metadata hostname: {host}",
-            code="SSRF_PRIVATE_HOST_BLOCKED",
-        )
-
-    if _is_obfuscated_ip_host(host):
-        raise GateError(
-            f"{field_name} uses an obfuscated or shorthand IP hostname: {host}",
-            code="SSRF_OBFUSCATED_IP_BLOCKED",
-        )
-
-    # Check direct IP literal
-    try:
-        ip_literal = ipaddress.ip_address(host)
-    except ValueError:
-        ip_literal = None
-
-    if ip_literal is not None:
-        if not _is_public_ip(ip_literal):
-            raise GateError(
-                f"{field_name} targets a non-public IP address: {host}",
-                code="SSRF_PRIVATE_IP_BLOCKED",
-            )
+    if is_ip_literal:
         return cleaned
 
-    if "." not in host:
-        raise GateError(
-            f"{field_name} must use a fully qualified public domain name: {host}",
-            code="SSRF_PRIVATE_HOST_BLOCKED",
-        )
-
-    # Best-effort DNS resolution guard to block internal rebinding when resolvable
+    # Always perform live DNS resolution guard (never cached) to block DNS rebinding.
     try:
         addr_infos = socket.getaddrinfo(host, port if port is not None else 443, type=socket.SOCK_STREAM)
     except OSError:
@@ -259,12 +311,11 @@ def validate_https_url(url: str, *, field_name: str = "url") -> str:
         sockaddr = info[4]
         if not sockaddr:
             continue
-        ip_str = str(sockaddr[0]).split("%", 1)[0]
-        try:
-            resolved_ip = ipaddress.ip_address(ip_str)
-        except ValueError:
-            continue
-        if not _is_public_ip(resolved_ip):
+        raw_ip = sockaddr[0]
+        ip_str = raw_ip if isinstance(raw_ip, str) else str(raw_ip)
+        if "%" in ip_str:
+            ip_str = ip_str.split("%", 1)[0]
+        if not _is_public_ip_str(ip_str):
             raise GateError(
                 f"{field_name} resolved to a non-public IP address ({ip_str})",
                 code="SSRF_DNS_REBIND_BLOCKED",
