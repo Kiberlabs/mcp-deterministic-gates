@@ -128,8 +128,25 @@ def test_zero_pii_or_r3_strings_in_repo() -> None:
     for path in list((REPO_ROOT / "src").rglob("*.py")) + [
         REPO_ROOT / "README.md",
         REPO_ROOT / "pyproject.toml",
+        REPO_ROOT / "server.json",
     ]:
         content = path.read_text(encoding="utf-8")
         for token in forbidden:
             assert token not in content, f"Forbidden token {token} found in {path}"
         assert not phone_re.search(content), f"Phone pattern found in {path}"
+
+
+def test_mcp_registry_server_json_and_apify_store_links() -> None:
+    import json
+
+    manifest = json.loads((REPO_ROOT / "server.json").read_text(encoding="utf-8"))
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+
+    assert manifest["name"] == "io.github.kiberlabs/mcp-deterministic-gates"
+    assert f'<!-- mcp-name: {manifest["name"]} -->' in readme
+    assert f'version = "{manifest["version"]}"' in pyproject
+    assert manifest["packages"][0]["registryType"] == "pypi"
+    assert manifest["packages"][0]["transport"]["type"] == "stdio"
+    for tool in TOOLS_BY_NAME.values():
+        assert f"https://apify.com/{tool.actor_id}" in readme

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.kiberlabs/mcp-deterministic-gates",
+  "title": "KiberLabs Deterministic Gates",
+  "description": "Zero-dependency Python 3.11+ MCP stdio server exposing 5 deterministic Pay-Per-Event Apify verification gates (EU/VeriFactu invoice audit, RAG hallucination gate, Spain/EU B2B tenders, GDPR lead triage, and Tukey net-margin sieve).",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/Kiberlabs/mcp-deterministic-gates",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "mcp-deterministic-gates",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "APIFY_TOKEN",
+          "description": "Apify API token sent strictly via Authorization: Bearer header for live Actor runs (optional when MCP_GATES_OFFLINE_DEMO=1).",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}
