@@ -10,7 +10,22 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "KiberLabs Engineering", email = "noreply@kiberlabs.github.io" }]
+keywords = ["mcp", "model-context-protocol", "apify", "deterministic", "rag", "verifactu", "iban", "gdpr", "ssrf"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://apify.com/amagalhaes"
+Repository = "https://github.com/Kiberlabs/mcp-deterministic-gates"
+"Live Sandbox" = "https://kiberlabs.github.io/#sandbox"
+"Glama MCP" = "https://glama.ai/mcp/servers/Kiberlabs/mcp-deterministic-gates"
 
 [project.optional-dependencies]
 dev = [

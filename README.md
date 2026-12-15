@@ -4,6 +4,7 @@
 
 [![CI](https://github.com/Kiberlabs/mcp-deterministic-gates/actions/workflows/ci.yml/badge.svg)](https://github.com/Kiberlabs/mcp-deterministic-gates/actions/workflows/ci.yml)
 [![Apify Store](https://img.shields.io/badge/Apify%20Store-5%20Live%20Actors-00C27A)](https://apify.com/amagalhaes)
+[![Glama MCP](https://glama.ai/mcp/servers/Kiberlabs/mcp-deterministic-gates/badge)](https://glama.ai/mcp/servers/Kiberlabs/mcp-deterministic-gates)
 
 Zero-dependency **Python 3.11+ Model Context Protocol (MCP) stdio server and typed SDK** exposing all 5 deterministic **[KiberLabs Apify Verification Gates](https://apify.com/amagalhaes)** (`2024-11-05` NDJSON JSON-RPC 2.0).
 
@@ -115,6 +116,12 @@ mcp-deterministic-gates --stdio
   }
 }
 ```
+
+---
+
+## Glama MCP Listing
+
+Explore this server on the [Glama MCP Server Directory (`Kiberlabs/mcp-deterministic-gates`)](https://glama.ai/mcp/servers/Kiberlabs/mcp-deterministic-gates) to browse its 5 tool schemas, inspect its quality and security checks, or test it online with [MCP Inspector](https://glama.ai/mcp/inspector) before installing locally.
 
 ---
 
