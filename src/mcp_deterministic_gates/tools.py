@@ -596,7 +596,11 @@ def _validate_field(key: str, val: Any, fv: _FieldValidator) -> None:
             raise GateError(f"Parameter '{key}' must be one of {fv.enum_raw}", code="INVALID_PARAMS")
         return
     if tag == _T_NUM:
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or (isinstance(val, float) and not math.isfinite(val))
+        ):
             raise GateError(f"Parameter '{key}' must be a finite number", code="INVALID_PARAMS")
         if fv.minimum is not None and val < fv.minimum:
             raise GateError(f"Parameter '{key}' must be >= {fv.minimum}", code="INVALID_PARAMS")

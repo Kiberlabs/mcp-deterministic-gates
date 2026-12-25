@@ -2,23 +2,83 @@
 
 from __future__ import annotations
 
+import contextvars
 from functools import lru_cache
+import http.client
 import json
 import os
 import re
 import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
-from mcp_deterministic_gates.models import GateError, GateRunResult, validate_https_url
+from mcp_deterministic_gates.models import GateError, GateRunResult, _resolve_https_url, validate_https_url
 from mcp_deterministic_gates.tools import TOOLS_BY_NAME, _validate_tool_args_dict, validate_tool_arguments
 
 DEFAULT_APIFY_BASE_URL = "https://api.apify.com"
-_ACTOR_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_ACTOR_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _COMPACT_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
 _COMPACT_ENCODE = _COMPACT_ENCODER.encode
+_PINNED_IPS: contextvars.ContextVar[dict[tuple[str, int], tuple[str, ...]] | None] = (
+    contextvars.ContextVar("_pinned_ips", default=None)
+)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection pinned to SSRF-validated IP addresses with preserved SNI/Host."""
+
+    def connect(self) -> None:
+        if self._tunnel_host:
+            raise GateError("HTTPS proxy tunneling is blocked by SSRF guard", code="SSRF_PROXY_BLOCKED")
+        host = self.host
+        port = self.port or 443
+        norm_host = host.rstrip(".").lower()
+        pinned_map = _PINNED_IPS.get()
+        pinned_ips = pinned_map.pop((norm_host, port), None) if pinned_map is not None else None
+        if pinned_ips is None:
+            url = f"https://[{host}]:{port}" if ":" in host else f"https://{host}:{port}"
+            _, norm_host, port, pinned_ips = _resolve_https_url(url, field_name="endpoint_url")
+
+        last_err: OSError | None = None
+        sock: socket.socket | None = None
+        for ip_str in pinned_ips:
+            try:
+                sock = socket.create_connection((ip_str, port), self.timeout, self.source_address)
+                break
+            except OSError as exc:
+                last_err = exc
+        if sock is None:
+            if last_err is not None:
+                raise last_err
+            raise GateError(
+                "endpoint_url did not resolve to a connectable public IP",
+                code="SSRF_DNS_RESOLUTION_FAILED",
+            )
+
+        self.sock = sock
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=norm_host)
+        except Exception:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            raise
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context: ssl.SSLContext | None = None) -> None:
+        super().__init__(context=context if context is not None else ssl.create_default_context())
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
 
 
 class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -35,14 +95,17 @@ class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
     ) -> urllib.request.Request | None:
         resolved = urllib.parse.urljoin(req.full_url, newurl)
         try:
-            validate_https_url(resolved, field_name="redirect_url")
-            orig_host = (urllib.parse.urlsplit(req.full_url).hostname or "").rstrip(".").lower()
-            next_host = (urllib.parse.urlsplit(resolved).hostname or "").rstrip(".").lower()
-            if orig_host != next_host:
-                raise GateError(
-                    f"Cross-host redirect blocked ({orig_host} -> {next_host})",
-                    code="SSRF_REDIRECT_BLOCKED",
-                )
+            orig_parts = urllib.parse.urlsplit(req.full_url)
+            expected_origin = (
+                orig_parts.scheme.lower(),
+                (orig_parts.hostname or "").rstrip(".").lower(),
+                orig_parts.port or 443,
+            )
+            _, next_host, next_port, next_ips = _resolve_https_url(
+                resolved,
+                field_name="redirect_url",
+                expected_origin=expected_origin,
+            )
         except GateError:
             if fp is not None:
                 try:
@@ -50,10 +113,13 @@ class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
                 except OSError:
                     pass
             raise
+        pinned_map = _PINNED_IPS.get()
+        if pinned_map is not None:
+            pinned_map[(next_host, next_port)] = next_ips
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
-_SAFE_OPENER = urllib.request.build_opener(_SSRFRedirectHandler())
+_SAFE_OPENER = urllib.request.build_opener(_PinnedHTTPSHandler(), _SSRFRedirectHandler())
 _STDLIB_URLOPEN = urllib.request.urlopen
 
 
@@ -287,7 +353,12 @@ class ApifyGateClient:
         opener: urllib.request.OpenerDirector | None = None,
     ) -> None:
         raw_base = base_url if base_url is not None else os.environ.get("APIFY_API_BASE_URL", DEFAULT_APIFY_BASE_URL)
-        self.base_url = validate_https_url(raw_base, field_name="APIFY_API_BASE_URL").rstrip("/")
+        self._explicit_offline_demo = offline_demo
+        # Skip live DNS for the built-in default host in offline demo mode so air-gapped CLI runs work.
+        if raw_base == DEFAULT_APIFY_BASE_URL and self.is_offline_demo():
+            self.base_url = DEFAULT_APIFY_BASE_URL
+        else:
+            self.base_url = validate_https_url(raw_base, field_name="APIFY_API_BASE_URL").rstrip("/")
         if timeout_seconds < 1 or timeout_seconds > 300:
             raise GateError("timeout_seconds must be between 1 and 300", code="INVALID_CONFIG")
         if memory_mbytes < 256 or memory_mbytes > 4096:
@@ -295,7 +366,6 @@ class ApifyGateClient:
         self.timeout_seconds = timeout_seconds
         self.memory_mbytes = memory_mbytes
         self._explicit_token = token
-        self._explicit_offline_demo = offline_demo
         self._opener = opener
 
     def is_offline_demo(self) -> bool:
@@ -346,6 +416,10 @@ class ApifyGateClient:
             )
 
         token = self._resolve_token()
+        _, base_host, base_port, base_ips = _resolve_https_url(
+            self.base_url,
+            field_name="APIFY_API_BASE_URL",
+        )
         endpoint_url = self.build_run_url(spec.actor_id)
         payload_bytes = _COMPACT_ENCODE(validated_args).encode("utf-8")
 
@@ -354,19 +428,23 @@ class ApifyGateClient:
             data=payload_bytes,
             method="POST",
             headers={
-                "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
                 "User-Agent": "mcp-deterministic-gates/0.1.0",
             },
         )
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
 
         try:
             timeout_val = float(self.timeout_seconds + 5)
             if self._opener is not None:
                 response_cm = self._opener.open(request, timeout=timeout_val)
             elif urllib.request.urlopen is _STDLIB_URLOPEN:
-                response_cm = _SAFE_OPENER.open(request, timeout=timeout_val)
+                pin_token = _PINNED_IPS.set({(base_host, base_port): base_ips})
+                try:
+                    response_cm = _SAFE_OPENER.open(request, timeout=timeout_val)
+                finally:
+                    _PINNED_IPS.reset(pin_token)
             else:
                 response_cm = urllib.request.urlopen(request, timeout=timeout_val)
 

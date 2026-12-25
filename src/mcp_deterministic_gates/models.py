@@ -176,13 +176,19 @@ def _validate_url_static(cleaned: str) -> tuple[str, int | None, bool, str | Non
             "contains invalid control characters, whitespace, or exceeds length limit",
         )
 
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return ("", None, False, "SSRF_INVALID_URL", "is not a valid URL")
+
     scheme = parsed.scheme
     if scheme != "https" and scheme.lower() != "https":
         return ("", None, False, "SSRF_SCHEME_BLOCKED", "must use the https:// scheme")
     netloc = parsed.netloc
     if "@" in netloc or parsed.username is not None or parsed.password is not None:
         return ("", None, False, "SSRF_CREDENTIALS_BLOCKED", "must not contain embedded credentials")
+    if not netloc.isascii():
+        return ("", None, False, "SSRF_INVALID_URL", "must use an ASCII/punycode hostname")
 
     if "[" not in netloc and ":" not in netloc:
         port = None
@@ -232,6 +238,10 @@ def _validate_url_static(cleaned: str) -> tuple[str, int | None, bool, str | Non
                 "SSRF_PRIVATE_HOST_BLOCKED",
                 f"must use a fully qualified public domain name: {host}",
             )
+        try:
+            host.encode("idna")
+        except UnicodeError:
+            return ("", None, False, "SSRF_INVALID_URL", "has an invalid hostname encoding")
         return (host, port, False, None, None)
 
     if _is_obfuscated_ip_host(host):
@@ -262,6 +272,11 @@ def _validate_url_static(cleaned: str) -> tuple[str, int | None, bool, str | Non
             f"must use a fully qualified public domain name: {host}",
         )
 
+    try:
+        host.encode("idna")
+    except UnicodeError:
+        return ("", None, False, "SSRF_INVALID_URL", "has an invalid hostname encoding")
+
     return (host, port, False, None, None)
 
 
@@ -275,13 +290,13 @@ def _is_public_ip_str(ip_str: str) -> bool:
     return _is_public_ip(resolved_ip)
 
 
-def validate_https_url(url: str, *, field_name: str = "url") -> str:
-    """Validate that *url* is a public HTTPS URL free of SSRF vectors.
-
-    Rejects non-HTTPS schemes, userinfo credentials, control characters,
-    private/loopback/link-local/CGNAT/metadata IPs, obfuscated IP literals,
-    internal hostnames, and DNS resolutions pointing to non-global IPs.
-    """
+def _resolve_https_url(
+    url: str,
+    *,
+    field_name: str = "url",
+    expected_origin: tuple[str, str, int] | None = None,
+) -> tuple[str, str, int, tuple[str, ...]]:
+    """Validate URL and return (cleaned_url, normalized_host, port, vetted_public_ips)."""
     if not isinstance(url, str):
         raise GateError(f"{field_name} must be a string", code="SSRF_INVALID_URL")
 
@@ -298,15 +313,32 @@ def validate_https_url(url: str, *, field_name: str = "url") -> str:
     if err_code is not None:
         raise GateError(f"{field_name} {err_suffix}", code=err_code)
 
+    eff_port = port if port is not None else 443
+    if expected_origin is not None and ("https", host, eff_port) != expected_origin:
+        orig_scheme, orig_host, orig_port = expected_origin
+        raise GateError(
+            f"Cross-origin redirect blocked ({orig_scheme}://{orig_host}:{orig_port} -> https://{host}:{eff_port})",
+            code="SSRF_REDIRECT_BLOCKED",
+        )
     if is_ip_literal:
-        return cleaned
+        return (cleaned, host, eff_port, (host,))
 
-    # Always perform live DNS resolution guard (never cached) to block DNS rebinding.
+    # Always perform live DNS resolution guard (never cached) and fail closed on lookup errors.
     try:
-        addr_infos = socket.getaddrinfo(host, port if port is not None else 443, type=socket.SOCK_STREAM)
-    except OSError:
-        addr_infos = []
+        addr_infos = socket.getaddrinfo(host, eff_port, type=socket.SOCK_STREAM)
+    except UnicodeError as exc:
+        raise GateError(
+            f"{field_name} has an invalid hostname encoding",
+            code="SSRF_INVALID_URL",
+        ) from exc
+    except OSError as exc:
+        raise GateError(
+            f"{field_name} failed DNS resolution for host: {host}",
+            code="SSRF_DNS_RESOLUTION_FAILED",
+        ) from exc
 
+    resolved_ips: list[str] = []
+    seen_ips: set[str] = set()
     for info in addr_infos:
         sockaddr = info[4]
         if not sockaddr:
@@ -320,5 +352,25 @@ def validate_https_url(url: str, *, field_name: str = "url") -> str:
                 f"{field_name} resolved to a non-public IP address ({ip_str})",
                 code="SSRF_DNS_REBIND_BLOCKED",
             )
+        if ip_str not in seen_ips:
+            seen_ips.add(ip_str)
+            resolved_ips.append(ip_str)
 
+    if not resolved_ips:
+        raise GateError(
+            f"{field_name} did not resolve to any public IP address: {host}",
+            code="SSRF_DNS_RESOLUTION_FAILED",
+        )
+
+    return (cleaned, host, eff_port, tuple(resolved_ips))
+
+
+def validate_https_url(url: str, *, field_name: str = "url") -> str:
+    """Validate that *url* is a public HTTPS URL free of SSRF vectors.
+
+    Rejects non-HTTPS schemes, userinfo credentials, control characters,
+    private/loopback/link-local/CGNAT/metadata IPs, obfuscated IP literals,
+    internal hostnames, and DNS resolutions pointing to non-global IPs.
+    """
+    cleaned, _, _, _ = _resolve_https_url(url, field_name=field_name)
     return cleaned

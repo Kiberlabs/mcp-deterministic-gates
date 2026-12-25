@@ -141,6 +141,8 @@ class MCPServer:
             payload = _JSON_LOADS(raw_line)
         except json.JSONDecodeError as exc:
             return _jsonrpc_error(None, PARSE_ERROR, f"Parse error: {exc.msg}")
+        except (ValueError, RecursionError):
+            return _jsonrpc_error(None, PARSE_ERROR, "Parse error: invalid or overly complex JSON")
 
         if not isinstance(payload, dict):
             return _jsonrpc_error(None, INVALID_REQUEST, "Invalid Request: expected JSON object")
@@ -286,6 +288,11 @@ class MCPServer:
             payload = _JSON_LOADS(raw_line)
         except json.JSONDecodeError as exc:
             return _COMPACT_ENCODE(_jsonrpc_error(None, PARSE_ERROR, f"Parse error: {exc.msg}")) + "\n"
+        except (ValueError, RecursionError):
+            return (
+                _COMPACT_ENCODE(_jsonrpc_error(None, PARSE_ERROR, "Parse error: invalid or overly complex JSON"))
+                + "\n"
+            )
 
         if not isinstance(payload, dict):
             return _COMPACT_ENCODE(_jsonrpc_error(None, INVALID_REQUEST, "Invalid Request: expected JSON object")) + "\n"
@@ -490,6 +497,9 @@ def main(argv: list[str] | None = None) -> int:
                 tool_args = _JSON_LOADS(args.input_json)
             except json.JSONDecodeError as exc:
                 sys.stderr.write(f"Invalid --input-json: {exc.msg}\n")
+                return 2
+            except (ValueError, RecursionError):
+                sys.stderr.write("Invalid --input-json: invalid or overly complex JSON\n")
                 return 2
         else:
             tool_args = dict(DEMO_DEFAULT_ARGUMENTS[args.demo])

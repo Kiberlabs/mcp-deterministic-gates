@@ -298,3 +298,84 @@ def test_stdio_tools_call_handles_invalid_port_without_crashing(bad_port_url: st
     err_payload = json.loads(responses[0]["result"]["content"][0]["text"])
     assert err_payload["error"] == "SSRF_INVALID_URL"
     assert responses[1] == {"jsonrpc": "2.0", "id": 100, "result": {}}
+
+
+@pytest.mark.parametrize(
+    "bad_endpoint",
+    [
+        "https://[::1/",
+        "https://a]b/",
+        "https://metadata.google.internal\u200b/",
+        "https://\uffff.com/",
+    ],
+)
+def test_stdio_tools_call_handles_malformed_ipv6_and_unicode_hosts_without_crashing(
+    bad_endpoint: str,
+) -> None:
+    server = MCPServer(ApifyGateClient(offline_demo=True))
+    responses = _run_ndjson(
+        server,
+        [
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spain_eu_b2b_tenders",
+                        "arguments": {
+                            "country": "ESP",
+                            "maxItems": 1,
+                            "customEndpointUrl": bad_endpoint,
+                        },
+                    },
+                }
+            ),
+            json.dumps({"jsonrpc": "2.0", "id": 102, "method": "ping"}),
+        ],
+    )
+    assert len(responses) == 2
+    assert responses[0]["result"]["isError"] is True
+    assert json.loads(responses[0]["result"]["content"][0]["text"])["error"] == "SSRF_INVALID_URL"
+    assert responses[1] == {"jsonrpc": "2.0", "id": 102, "result": {}}
+
+
+def test_stdio_handles_deep_nesting_huge_json_int_and_number_overflow_without_crashing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = MCPServer(ApifyGateClient(offline_demo=True))
+    deep_line = '{"jsonrpc":"2.0","id":1,"method":"ping","params":' + "[" * 2000 + "]" * 2000 + "}"
+    huge_id_line = '{"jsonrpc":"2.0","id":' + "9" * 5000 + ',"method":"ping"}'
+    overflow_num_line = (
+        '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":'
+        '{"name":"eu_invoice_verifactu_gate","arguments":{"priceTolerancePct":'
+        + "1"
+        + "0" * 309
+        + "}}}"
+    )
+
+    responses = _run_ndjson(
+        server,
+        [deep_line, huge_id_line, overflow_num_line, json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"})],
+    )
+    assert len(responses) == 4
+    # Python 3.15 parses deep arrays iteratively (returning INVALID_PARAMS); <=3.14 raises RecursionError (PARSE_ERROR).
+    assert responses[0]["error"]["code"] in (PARSE_ERROR, INVALID_PARAMS)
+    assert responses[1]["error"]["code"] == PARSE_ERROR
+    assert responses[2]["error"]["code"] == INVALID_PARAMS
+    assert responses[3] == {"jsonrpc": "2.0", "id": 3, "result": {}}
+
+    # Verify handle_line() path matches _handle_line_ndjson().
+    assert server.handle_line(huge_id_line)["error"]["code"] == PARSE_ERROR  # type: ignore[index]
+
+    # Deterministically verify RecursionError handling across all Python versions.
+    def raise_recursion(_raw: str) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("mcp_deterministic_gates.server._JSON_LOADS", raise_recursion)
+    assert server.handle_line("{}")["error"]["code"] == PARSE_ERROR  # type: ignore[index]
+    assert json.loads(server._handle_line_ndjson("{}"))["error"]["code"] == PARSE_ERROR  # type: ignore[arg-type]
+    assert main(["--demo", "eu_invoice_verifactu_gate", "--input-json", "{}"]) == 2
+
+    monkeypatch.undo()
+    assert main(["--demo", "eu_invoice_verifactu_gate", "--input-json", "9" * 5000]) == 2

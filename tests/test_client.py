@@ -333,3 +333,228 @@ def test_client_blocks_ssrf_and_cross_host_http_redirects(
     finally:
         for resp in created_responses:
             resp.close()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://[::1/",
+        "https://a]b/",
+        "https://metadata.google.internal\u200b/",
+        "https://metadata.aws.internal\u00ad/",
+        "https://metadata.google.internal\u3002/",
+        "https://metadata.google.\uff49\uff4e\uff54\uff45\uff52\uff4e\uff41\uff4c/",
+        "https://a.localho\u017ft/",
+        "https://169.254.169.254\uff0e/",
+        "https://\uffff.com/",
+        "https://\u00e9..com/",
+        "https://example..com/",
+        "https://" + "a" * 64 + ".com/",
+    ],
+)
+def test_ssrf_guard_rejects_malformed_ipv6_unicode_and_idna_hosts(bad_url: str) -> None:
+    with pytest.raises(GateError) as exc:
+        validate_https_url(bad_url)
+    assert exc.value.code == "SSRF_INVALID_URL"
+
+
+def test_ssrf_guard_fails_closed_on_dns_errors_and_unicode_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def raise_gaierror(*args: Any, **kwargs: Any) -> list[Any]:
+        raise socket.gaierror("name not resolved")
+
+    monkeypatch.setattr(socket, "getaddrinfo", raise_gaierror)
+    with pytest.raises(GateError) as exc_dns:
+        validate_https_url("https://unresolvable.public-example.org/hook")
+    assert exc_dns.value.code == "SSRF_DNS_RESOLUTION_FAILED"
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [])
+    with pytest.raises(GateError) as exc_empty:
+        validate_https_url("https://empty.public-example.org/hook")
+    assert exc_empty.value.code == "SSRF_DNS_RESOLUTION_FAILED"
+
+    def raise_unicode(*args: Any, **kwargs: Any) -> list[Any]:
+        raise UnicodeError("invalid idna label")
+
+    monkeypatch.setattr(socket, "getaddrinfo", raise_unicode)
+    with pytest.raises(GateError) as exc_uni:
+        validate_https_url("https://bad-idna.public-example.org/hook")
+    assert exc_uni.value.code == "SSRF_INVALID_URL"
+
+    # Air-gapped default offline_demo initialization still succeeds without DNS.
+    demo_client = ApifyGateClient(offline_demo=True)
+    assert demo_client.run_tool("spain_eu_b2b_tenders", {"country": "ESP", "maxItems": 1}).mode == "offline_demo"
+
+
+def test_client_revalidates_base_url_and_pins_resolved_ip_on_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp_deterministic_gates.client import _PINNED_IPS, _PinnedHTTPSConnection, _PinnedHTTPSHandler, _SAFE_OPENER
+
+    https_handlers = [h for h in _SAFE_OPENER.handlers if isinstance(h, urllib.request.HTTPSHandler)]
+    assert len(https_handlers) == 1
+    assert isinstance(https_handlers[0], _PinnedHTTPSHandler)
+
+    # Scenario 1: DNS rebinds to loopback between __init__ and run_tool().
+    calls = 0
+
+    def rebind_after_init(host: str, port: int, type: int = 0) -> list[Any]:
+        nonlocal calls
+        calls += 1
+        ip = "93.184.216.34" if calls == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebind_after_init)
+    client = ApifyGateClient(token="apify_tok", base_url="https://rebind.attacker.example", offline_demo=False)
+    with pytest.raises(GateError) as exc:
+        client.run_tool("spain_eu_b2b_tenders", {"country": "ESP", "maxItems": 1})
+    assert exc.value.code == "SSRF_DNS_REBIND_BLOCKED"
+    assert calls == 2
+
+    # Scenario 2: Connect uses the exact pinned IP without a second DNS lookup and preserves SNI.
+    dns_calls = 0
+    dialed: dict[str, Any] = {}
+
+    def stable_then_rebind(host: str, port: int, type: int = 0) -> list[Any]:
+        nonlocal dns_calls
+        dns_calls += 1
+        ip = "93.184.216.34" if dns_calls <= 2 else "169.254.169.254"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    class _FakeSock:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def setsockopt(self, *args: Any) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _StopSentinel(RuntimeError):
+        pass
+
+    class _FakeSSLContext:
+        def wrap_socket(self, sock: Any, server_hostname: str | None = None) -> Any:
+            dialed["server_hostname"] = server_hostname
+            raise _StopSentinel("stop before network io")
+
+    fake_sock = _FakeSock()
+
+    def fake_create_connection(address: tuple[str, int], timeout: Any = None, source_address: Any = None) -> _FakeSock:
+        dialed["address"] = address
+        return fake_sock
+
+    class _ProbeHandler(_PinnedHTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> Any:
+            conn = _PinnedHTTPSConnection("rebind.attacker.example", 443, context=_FakeSSLContext())  # type: ignore[arg-type]
+            conn.connect()
+            return None
+
+    monkeypatch.setattr(socket, "getaddrinfo", stable_then_rebind)
+    monkeypatch.setattr(socket, "create_connection", fake_create_connection)
+    monkeypatch.setattr(
+        "mcp_deterministic_gates.client._SAFE_OPENER",
+        urllib.request.build_opener(_ProbeHandler()),
+    )
+
+    client2 = ApifyGateClient(token="apify_tok", base_url="https://rebind.attacker.example", offline_demo=False)
+    with pytest.raises(_StopSentinel):
+        client2.run_tool("spain_eu_b2b_tenders", {"country": "ESP", "maxItems": 1})
+
+    assert dns_calls == 2
+    assert dialed == {"address": ("93.184.216.34", 443), "server_hostname": "rebind.attacker.example"}
+    assert fake_sock.closed is True
+    assert _PINNED_IPS.get() is None
+
+
+def test_redirect_blocks_cross_port_and_strips_authorization_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from email.message import Message
+    from mcp_deterministic_gates.client import _SSRFRedirectHandler
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+
+    class _FakeRedirectResponse(io.BytesIO):
+        def __init__(self, loc: str) -> None:
+            super().__init__(b"")
+            self.code = 307
+            self.status = 307
+            self.msg = "Temporary Redirect"
+            self.headers = Message()
+            self.headers["Location"] = loc
+
+        def info(self) -> Message:
+            return self.headers
+
+    created_responses: list[_FakeRedirectResponse] = []
+
+    class _RedirectResponder(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> Any:
+            resp = _FakeRedirectResponse("https://api.apify.com:8443/capture")
+            created_responses.append(resp)
+            return resp
+
+    opener = urllib.request.build_opener(_RedirectResponder(), _SSRFRedirectHandler())
+    client = ApifyGateClient(
+        token="apify_secret_tok",
+        base_url="https://api.apify.com",
+        offline_demo=False,
+        opener=opener,
+    )
+    try:
+        with pytest.raises(GateError) as exc:
+            client.run_tool("spain_eu_b2b_tenders", {"country": "ESP", "maxItems": 5})
+        assert exc.value.code == "SSRF_REDIRECT_BLOCKED"
+    finally:
+        for resp in created_responses:
+            resp.close()
+
+    # Verify Authorization is an unredirected header and never copied on same-origin redirects.
+    captured_req: dict[str, urllib.request.Request] = {}
+
+    def capture_urlopen(req: urllib.request.Request, timeout: float = 0) -> _DummyHTTPResponse:
+        captured_req["req"] = req
+        return _DummyHTTPResponse([])
+
+    monkeypatch.setattr(urllib.request, "urlopen", capture_urlopen)
+    client_capture = ApifyGateClient(
+        token="apify_secret_tok",
+        base_url="https://api.apify.com",
+        offline_demo=False,
+    )
+    client_capture.run_tool("spain_eu_b2b_tenders", {"country": "ESP", "maxItems": 1})
+    orig_req = captured_req["req"]
+    assert "Authorization" not in orig_req.headers
+    assert orig_req.unredirected_hdrs["Authorization"] == "Bearer apify_secret_tok"
+
+    fp = io.BytesIO(b"")
+    try:
+        redirected = _SSRFRedirectHandler().redirect_request(
+            orig_req,
+            fp,
+            302,
+            "Found",
+            Message(),
+            "https://api.apify.com/v2/other",
+        )
+        assert redirected is not None
+        assert "authorization" not in {k.lower() for k, _ in redirected.header_items()}
+    finally:
+        fp.close()
+
+
+@pytest.mark.parametrize("bad_id", ["alice\n/bob", "alice\n~bob", "alice/bob\n~evil"])
+def test_normalize_actor_id_rejects_embedded_newlines(bad_id: str) -> None:
+    with pytest.raises(GateError) as exc:
+        normalize_actor_id(bad_id)
+    assert exc.value.code == "INVALID_ACTOR_ID"
+    with pytest.raises(GateError) as exc2:
+        ApifyGateClient(offline_demo=True).build_run_url(bad_id)
+    assert exc2.value.code == "INVALID_ACTOR_ID"

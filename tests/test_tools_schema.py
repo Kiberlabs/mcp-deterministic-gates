@@ -150,3 +150,13 @@ def test_mcp_registry_server_json_and_apify_store_links() -> None:
     assert manifest["packages"][0]["transport"]["type"] == "stdio"
     for tool in TOOLS_BY_NAME.values():
         assert f"https://apify.com/{tool.actor_id}" in readme
+
+
+@pytest.mark.parametrize(
+    "bad_val",
+    [10**309, -(10**309), float("inf"), float("-inf"), float("nan")],
+)
+def test_number_validator_rejects_huge_ints_and_non_finite_floats(bad_val: int | float) -> None:
+    with pytest.raises(GateError) as exc:
+        validate_tool_arguments("eu_invoice_verifactu_gate", {"priceTolerancePct": bad_val})
+    assert exc.value.code == "INVALID_PARAMS"
