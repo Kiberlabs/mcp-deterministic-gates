@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import socket
+import ssl
 import urllib.error
 import urllib.request
 from typing import Any
@@ -436,6 +437,9 @@ def test_client_revalidates_base_url_and_pins_resolved_ip_on_connect(
         pass
 
     class _FakeSSLContext:
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+
         def wrap_socket(self, sock: Any, server_hostname: str | None = None) -> Any:
             dialed["server_hostname"] = server_hostname
             raise _StopSentinel("stop before network io")
