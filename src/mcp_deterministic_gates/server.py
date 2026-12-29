@@ -305,7 +305,7 @@ class MCPServer:
             ):
                 validated = _validate_tool_args_dict(tool_name, arguments or {})
                 if validated:
-                    client._validate_endpoint_overrides(validated)
+                    validated = client._validate_endpoint_overrides(validated)
                 cache_key = _offline_demo_cache_key(tool_name, validated)
                 if cache_key is not None:
                     raw_text, _ = _offline_demo_text_pair(*cache_key)
@@ -439,7 +439,7 @@ class MCPServer:
                 ):
                     validated = _validate_tool_args_dict(tool_name, arguments or {})
                     if validated:
-                        client._validate_endpoint_overrides(validated)
+                        validated = client._validate_endpoint_overrides(validated)
                     cache_key = _offline_demo_cache_key(tool_name, validated)
                     if cache_key is not None:
                         _, escaped_inner = _offline_demo_text_pair(*cache_key)

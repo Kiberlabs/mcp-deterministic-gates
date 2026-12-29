@@ -502,3 +502,65 @@ def test_stdio_strict_utf8_input_and_lf_only_output_without_crashing() -> None:
     assert s0["error"]["code"] == PARSE_ERROR
     assert s1["error"]["code"] == PARSE_ERROR
     assert s2 == {"jsonrpc": "2.0", "id": 7, "result": {}}
+
+
+def test_stdio_survives_transport_exceptions_and_returns_is_error_true(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.client
+    import socket
+    import ssl
+    import urllib.request
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+    secret = "tok_stdio_secret_abc123"
+    errors = iter(
+        [
+            http.client.IncompleteRead(b"partial", expected=100),
+            ssl.SSLError(f"ssl failure {secret}"),
+            ConnectionResetError(f"reset {secret}"),
+        ]
+    )
+
+    class _BoomResp:
+        status = 200
+
+        def read(self, amt: int | None = None) -> bytes:
+            raise next(errors)
+
+        def __enter__(self) -> _BoomResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: _BoomResp())
+    server = MCPServer(ApifyGateClient(token=secret, base_url="https://api.apify.com", offline_demo=False))
+    call_req = lambda rid: json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "method": "tools/call",
+            "params": {"name": "eu_invoice_verifactu_gate", "arguments": {}},
+        }
+    )
+    responses = _run_ndjson(
+        server,
+        [
+            call_req(1),
+            call_req(2),
+            call_req(3),
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
+        ],
+    )
+    assert len(responses) == 4
+    for idx in range(3):
+        assert responses[idx]["result"]["isError"] is True
+        raw_text = responses[idx]["result"]["content"][0]["text"]
+        assert secret not in raw_text
+        assert json.loads(raw_text)["error"] == "NETWORK_ERROR"
+    assert responses[3] == {"jsonrpc": "2.0", "id": 4, "result": {}}

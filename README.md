@@ -34,9 +34,9 @@ Instead of burning LLM tokens on ad-hoc parsing or risking silent hallucinations
 
 ## Security & Protocol Guarantees
 
-- **Pinned-IP HTTPS Transport & Local SSRF Guard (`_PinnedHTTPSConnection`):** Validates `APIFY_API_BASE_URL` on every live request (`https://` only; blocks embedded credentials, `localhost`/`.internal`/`.local` hostnames, cloud metadata endpoints such as `169.254.169.254` and `metadata.google.internal`, private/loopback/link-local/CGNAT/IPv6-transition IPs, obfuscated decimal/hex/octal/shorthand IPs, and private DNS resolutions). Outbound Apify calls use an HTTPS-only `urllib.request.OpenerDirector` (excluding `HTTPHandler`, `FTPHandler`, `FileHandler`, `DataHandler`, and `ProxyHandler`), connect directly to the SSRF-validated IP via `_PinnedHTTPSConnection` + `ContextVar` with preserved TLS SNI and a shared monotonic multi-IP failover deadline, block HTTPS proxy tunneling (`SSRF_PROXY_BLOCKED`), and enforce same-origin redirect re-validation and re-pinning (`_SSRFRedirectHandler`).
-- **Remote-Actor SSRF Trust Boundary:** `customEndpointUrl` and `sourceEndpointUrl` are also pre-validated on the local MCP host as Layer-1 input hygiene before forwarding arguments to Apify. Because the remote Apify Actor opens the actual outbound connection from Apify's infrastructure (different DNS/network view and separate connect time), local pre-validation alone cannot prevent split-horizon DNS or remote DNS rebinding — each remote Actor must enforce connect-time IP pinning independently at its own egress socket.
-- **Bearer-Only Apify Auth:** Sends `APIFY_TOKEN` strictly via an unredirected `Authorization: Bearer <token>` header over `POST /v2/acts/{user~actor}/run-sync-get-dataset-items?timeout=60&memory=256` (normalizing `/` to `~`). Tokens are never placed in query parameters, are stripped on redirects, and are scrubbed from error messages.
+- **Pinned-IP HTTPS Transport & Local SSRF Guard (`_PinnedHTTPSConnection`):** Validates `APIFY_API_BASE_URL` on every live request (`https://` only; rejects control characters/CRLF before trimming spaces; blocks embedded credentials, `localhost`/`.internal`/`.local` hostnames, cloud metadata endpoints such as `169.254.169.254` and `metadata.google.internal`, private/loopback/link-local/CGNAT/IPv6 site-local (`fec0::/10`)/NAT64 & SIIT (`64:ff9b::/96`, `64:ff9b:1::/48`, `::ffff:0:0:0/96`)/IPv4-mapped (`::ffff:0:0/96`)/6to4/Teredo IPs, obfuscated decimal/hex/octal/shorthand IPs, non-`AF_INET`/`AF_INET6` or unparseable DNS records, and private DNS resolutions). Outbound Apify calls use an HTTPS-only `urllib.request.OpenerDirector` (excluding `HTTPHandler`, `FTPHandler`, `FileHandler`, `DataHandler`, and `ProxyHandler`), connect directly to the SSRF-validated IP via `_PinnedHTTPSConnection` + `ContextVar` with preserved TLS SNI and a shared monotonic multi-IP failover deadline, block HTTPS proxy tunneling (`SSRF_PROXY_BLOCKED`), enforce same-origin redirect re-validation and re-pinning (`_SSRFRedirectHandler`), cap live responses at `16 MiB` (`RESPONSE_TOO_LARGE`), and map transport errors (`http.client.HTTPException`, `OSError`, `SSLError`, `IncompleteRead`) cleanly to `NETWORK_ERROR` (`isError: true`) without crashing `serve_stdio()`.
+- **Remote-Actor SSRF Trust Boundary:** `customEndpointUrl` and `sourceEndpointUrl` are also pre-validated and normalized on the local MCP host as Layer-1 input hygiene before forwarding arguments to Apify. Because the remote Apify Actor opens the actual outbound connection from Apify's infrastructure (different DNS/network view and separate connect time), local pre-validation alone cannot prevent split-horizon DNS or remote DNS rebinding — each remote Actor must enforce connect-time IP pinning independently at its own egress socket.
+- **Bearer-Only Apify Auth:** Sends `APIFY_TOKEN` strictly via an unredirected `Authorization: Bearer <token>` header over `POST /v2/acts/{user~actor}/run-sync-get-dataset-items?timeout=60&memory=256` (defaults `timeout=60`, `memory=256`; normalizing `/` to `~`). Tokens are never placed in query parameters, are stripped on redirects, and are scrubbed from bounded HTTP error bodies (before 300-char truncation) and network error messages.
 - **Fail-Closed Live Execution vs. Explicit Offline Demo:** Missing `APIFY_TOKEN` raises a clear `MISSING_APIFY_TOKEN` error (`isError: true` in MCP `tools/call`). Synthetic offline demo fixtures tagged `"mode": "offline_demo"` are returned **only** when `offline_demo=True`, `MCP_GATES_OFFLINE_DEMO=1`, or `--demo <tool>` is explicitly requested.
 - **Strict RFC 8259 NDJSON Stdio Framing:** Input lines are decoded in strict UTF-8 (invalid UTF-8 bytes and non-standard JSON constants `NaN`/`Infinity`/`-Infinity` return `-32700 Parse Error` without crashing the loop); non-finite float IDs such as `1e309` return `-32600 Invalid Request` with `"id": null`, and all serialized JSON uses `allow_nan=False`. Every response is flushed immediately as a single LF-only (`\n`) UTF-8 line to `stdout` (even on Windows); all server logs go strictly to `stderr`. Structurally valid JSON-RPC 2.0 notifications without `"id"` emit `0` bytes, malformed JSON objects lacking `"id"` (such as `{}` or `{"jsonrpc":"2.0","method":1}`) return `-32600 Invalid Request` with `"id": null`, and falsy valid IDs (`0`, `""`) are preserved.
 
@@ -62,7 +62,7 @@ mcp-deterministic-gates --demo eu_invoice_verifactu_gate
 ### Live Apify Execution
 
 ```bash
-export APIFY_TOKEN="apify_api_your_token_here"
+export APIFY_TOKEN="<YOUR_APIFY_TOKEN>"
 mcp-deterministic-gates --stdio
 ```
 
@@ -79,7 +79,7 @@ mcp-deterministic-gates --stdio
       "command": "mcp-deterministic-gates",
       "args": ["--stdio"],
       "env": {
-        "APIFY_TOKEN": "apify_api_your_token_here"
+        "APIFY_TOKEN": "<YOUR_APIFY_TOKEN>"
       }
     }
   }
@@ -95,7 +95,7 @@ mcp-deterministic-gates --stdio
       "command": "python",
       "args": ["-m", "mcp_deterministic_gates.server", "--stdio"],
       "env": {
-        "APIFY_TOKEN": "apify_api_your_token_here"
+        "APIFY_TOKEN": "<YOUR_APIFY_TOKEN>"
       }
     }
   }

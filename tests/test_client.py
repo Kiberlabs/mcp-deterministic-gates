@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -22,8 +24,8 @@ class _DummyHTTPResponse:
         self._body = json.dumps(payload).encode("utf-8")
         self.status = status
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, amt: int | None = None) -> bytes:
+        return self._body if amt is None else self._body[:amt]
 
     def __enter__(self) -> _DummyHTTPResponse:
         return self
@@ -225,8 +227,8 @@ def test_client_handles_timeout_and_malformed_json(monkeypatch: pytest.MonkeyPat
     class _BadJsonResp:
         status = 200
 
-        def read(self) -> bytes:
-            return b"not-json{"
+        def read(self, amt: int | None = None) -> bytes:
+            return b"not-json{" if amt is None else b"not-json{"[:amt]
 
         def __enter__(self) -> _BadJsonResp:
             return self
@@ -720,8 +722,8 @@ def test_client_rejects_non_finite_json_in_requests_and_upstream_responses(
     class _RawResp:
         status = 200
 
-        def read(self) -> bytes:
-            return raw_body
+        def read(self, amt: int | None = None) -> bytes:
+            return raw_body if amt is None else raw_body[:amt]
 
         def __enter__(self) -> _RawResp:
             return self
@@ -739,3 +741,336 @@ def test_client_rejects_non_finite_json_in_requests_and_upstream_responses(
     with pytest.raises(GateError) as exc_resp:
         client.run_tool("eu_invoice_verifactu_gate", {})
     assert exc_resp.value.code == "INVALID_RESPONSE"
+
+
+def test_ssrf_guard_fails_closed_on_unparseable_dns_and_non_inet_families(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp_deterministic_gates.models import _is_public_ip_str
+
+    for invalid_ip in ("not-an-ip", "", "999.999.999.999", "example.com", "127.0.0.1/8"):
+        assert _is_public_ip_str(invalid_ip) is False
+    assert _is_public_ip_str("93.184.216.34") is True
+    assert _is_public_ip_str("2606:4700:4700::1111") is True
+
+    bad_dns_results: list[list[Any]] = [
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("not-an-ip", 443))],
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("", 443))],
+        [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("%eth0", 443))],
+        [(socket.AF_UNSPEC, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 443))],
+        [(999, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 443))],
+        [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (999, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 443)),
+        ],
+    ]
+    for fake_result in bad_dns_results:
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *args, _r=fake_result, **kwargs: _r)
+        with pytest.raises(GateError) as exc:
+            validate_https_url("https://weird-dns.public-example.org/hook")
+        assert exc.value.code == "SSRF_DNS_REBIND_BLOCKED"
+
+
+@pytest.mark.parametrize(
+    "blocked_ipv6",
+    [
+        "fec0::1",
+        "feff::1",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::8.8.8.8",
+        "64:ff9b:1::127.0.0.1",
+        "64:ff9b:1::8.8.8.8",
+        "::ffff:8.8.8.8",
+        "::ffff:169.254.169.254",
+        "::ffff:0:127.0.0.1",
+    ],
+)
+def test_ssrf_guard_blocks_ipv6_site_local_nat64_siit_and_ipv4_mapped(
+    monkeypatch: pytest.MonkeyPatch,
+    blocked_ipv6: str,
+) -> None:
+    with pytest.raises(GateError) as exc_lit:
+        validate_https_url(f"https://[{blocked_ipv6}]/hook")
+    assert exc_lit.value.code == "SSRF_PRIVATE_IP_BLOCKED"
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (blocked_ipv6, port, 0, 0))],
+    )
+    with pytest.raises(GateError) as exc_dns:
+        validate_https_url("https://ipv6-rebind.public-example.org/hook")
+    assert exc_dns.value.code == "SSRF_DNS_REBIND_BLOCKED"
+
+
+def test_ssrf_guard_allows_global_unicast_ipv6_literal() -> None:
+    assert validate_https_url("https://[2606:4700:4700::1111]/v2") == "https://[2606:4700:4700::1111]/v2"
+
+
+def test_client_http_error_bounded_read_and_redacts_token_before_slicing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+    secret = "apify_" + "api_" + "superSecretTokenValue9876543210"
+    read_args: list[int | None] = []
+
+    class _BoundedErrStream:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+            self._pos = 0
+
+        def read(self, size: int | None = None) -> bytes:
+            read_args.append(size)
+            assert size is not None and size > 0, "HTTPError body read must be bounded"
+            chunk = self._payload[self._pos : self._pos + size]
+            self._pos += len(chunk)
+            return chunk
+
+        def close(self) -> None:
+            return None
+
+    # Token crosses the 300-char slice boundary (offset 290).
+    body_cross = ("A" * 290 + secret + " trailing").encode("utf-8")
+
+    def raise_cross(req: Any, timeout: float = 0) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            500,
+            "Internal Server Error",
+            {},  # type: ignore[arg-type]
+            _BoundedErrStream(body_cross),  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", raise_cross)
+    client = ApifyGateClient(token=secret, base_url="https://api.apify.com", offline_demo=False)
+    with pytest.raises(GateError) as exc1:
+        client.run_tool("eu_invoice_verifactu_gate", {})
+    assert exc1.value.code == "UPSTREAM_ERROR"
+    assert secret not in exc1.value.message
+    assert secret[:10] not in exc1.value.message
+    assert "superSecret" not in exc1.value.message
+    assert read_args and read_args[0] is not None and read_args[0] >= max(4096, len(secret) + 1024)
+
+    # Whitespace-padded token sitting right at the bounded-read tail must also never leak a prefix.
+    body_padded = (" " * 4090 + secret).encode("utf-8")
+
+    def raise_padded(req: Any, timeout: float = 0) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            401,
+            "Unauthorized",
+            {},  # type: ignore[arg-type]
+            _BoundedErrStream(body_padded),  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", raise_padded)
+    with pytest.raises(GateError) as exc2:
+        client.run_tool("eu_invoice_verifactu_gate", {})
+    assert exc2.value.code == "AUTH_ERROR"
+    assert secret not in exc2.value.message
+    assert secret[:6] not in exc2.value.message
+
+    # IncompleteRead while draining an HTTPError body still maps cleanly without crashing.
+    class _BrokenErrStream:
+        def read(self, size: int | None = None) -> bytes:
+            raise http.client.IncompleteRead(b"cut", expected=50)
+
+        def close(self) -> None:
+            return None
+
+    def raise_broken_err(req: Any, timeout: float = 0) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            502,
+            "Bad Gateway",
+            {},  # type: ignore[arg-type]
+            _BrokenErrStream(),  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", raise_broken_err)
+    with pytest.raises(GateError) as exc3:
+        client.run_tool("eu_invoice_verifactu_gate", {})
+    assert exc3.value.code == "UPSTREAM_ERROR"
+    assert exc3.value.status_code == 502
+
+    # Timing guard for token scrubbing regexes on adversarial input (<0.15s).
+    from mcp_deterministic_gates.client import _scrub_token
+
+    t0 = time.perf_counter()
+    scrubbed = _scrub_token("Bearer " * 5000 + secret + "x" * 5000, secret)
+    assert time.perf_counter() - t0 < 0.15
+    assert secret not in scrubbed
+
+
+def test_client_bounds_live_response_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mcp_deterministic_gates.client import _MAX_RESPONSE_BYTES
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+    observed_limits: list[int | None] = []
+
+    class _OversizedResp:
+        status = 200
+
+        def read(self, amt: int | None = None) -> bytes:
+            observed_limits.append(amt)
+            assert amt == _MAX_RESPONSE_BYTES + 1
+            return b"[" + (b" " * _MAX_RESPONSE_BYTES)
+
+        def __enter__(self) -> _OversizedResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: _OversizedResp())
+    client = ApifyGateClient(token="apify_tok", base_url="https://api.apify.com", offline_demo=False)
+    with pytest.raises(GateError) as exc:
+        client.run_tool("eu_invoice_verifactu_gate", {})
+    assert exc.value.code == "RESPONSE_TOO_LARGE"
+    assert observed_limits == [_MAX_RESPONSE_BYTES + 1]
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda tok: http.client.IncompleteRead(b"partial", expected=100),
+        lambda tok: ssl.SSLError(f"TLS failure with {tok}"),
+        lambda tok: ConnectionResetError(f"peer reset {tok}"),
+        lambda tok: http.client.RemoteDisconnected(f"remote closed {tok}"),
+        lambda tok: http.client.BadStatusLine(f"bad status {tok}"),
+        lambda tok: OSError(f"broken pipe {tok}"),
+    ],
+)
+def test_client_maps_transport_exceptions_to_network_error_and_scrubs_token(
+    monkeypatch: pytest.MonkeyPatch,
+    exc_factory: Any,
+) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+    secret = "tok_transport_secret_xyz987"
+
+    # Raised during response.read()
+    class _FailingReadResp:
+        status = 200
+
+        def read(self, amt: int | None = None) -> bytes:
+            raise exc_factory(secret)
+
+        def __enter__(self) -> _FailingReadResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: _FailingReadResp())
+    client = ApifyGateClient(token=secret, base_url="https://api.apify.com", offline_demo=False)
+    with pytest.raises(GateError) as exc_read:
+        client.run_tool("eu_invoice_verifactu_gate", {})
+    assert exc_read.value.code == "NETWORK_ERROR"
+    assert secret not in exc_read.value.message
+
+    # Raised during open/do_open
+    def failing_open(req: Any, timeout: float = 0) -> Any:
+        raise exc_factory(secret)
+
+    monkeypatch.setattr(urllib.request, "urlopen", failing_open)
+    with pytest.raises(GateError) as exc_open:
+        client.run_tool("eu_invoice_verifactu_gate", {})
+    assert exc_open.value.code == "NETWORK_ERROR"
+    assert secret not in exc_open.value.message
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://api.apify.com/v2\r\n",
+        "https://api.apify.com/v2\n",
+        "https://api.apify.com/v2\r",
+        "https://api.apify.com/v2\t",
+        "\r\nhttps://api.apify.com/v2",
+        "\thttps://api.apify.com/v2",
+        "https://api.apify.com/v2\x00",
+        "https://api.apify.com/v2\x7f",
+        "https://api.apify.com/v2\u2028",
+    ],
+)
+def test_ssrf_guard_rejects_leading_and_trailing_crlf_and_control_chars(bad_url: str) -> None:
+    with pytest.raises(GateError) as exc:
+        validate_https_url(bad_url)
+    assert exc.value.code == "SSRF_INVALID_URL"
+
+
+def test_endpoint_overrides_and_redirects_reject_crlf_and_propagate_cleaned_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from email.message import Message
+    from mcp_deterministic_gates.client import _SSRFRedirectHandler
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+
+    captured_body: dict[str, Any] = {}
+
+    def capture_urlopen(req: urllib.request.Request, timeout: float = 0) -> _DummyHTTPResponse:
+        captured_body["payload"] = json.loads(req.data.decode("utf-8"))  # type: ignore[union-attr]
+        return _DummyHTTPResponse([])
+
+    monkeypatch.setattr(urllib.request, "urlopen", capture_urlopen)
+    client = ApifyGateClient(token="apify_tok", base_url="https://api.apify.com", offline_demo=False)
+
+    # Trailing CRLF / bare control chars in override fields must be rejected.
+    for bad_override in ("https://api.apify.com/v2\r\n", "\r\n", "\t"):
+        with pytest.raises(GateError) as exc_bad:
+            client.run_tool(
+                "spain_eu_b2b_tenders",
+                {"country": "ESP", "maxItems": 5, "customEndpointUrl": bad_override},
+            )
+        assert exc_bad.value.code == "SSRF_INVALID_URL"
+
+    # Space-padded valid URL is cleaned and propagated to the outbound JSON payload.
+    caller_args = {
+        "country": "ESP",
+        "maxItems": 5,
+        "customEndpointUrl": "  https://api.apify.com/v2  ",
+    }
+    client.run_tool("spain_eu_b2b_tenders", caller_args)
+    assert captured_body["payload"]["customEndpointUrl"] == "https://api.apify.com/v2"
+    assert caller_args["customEndpointUrl"] == "  https://api.apify.com/v2  "
+
+    # Redirects reject leading/trailing CRLF BEFORE urljoin and propagate cleaned URL.
+    orig_req = urllib.request.Request("https://api.apify.com/v2/start", method="POST")
+    for bad_loc in ("https://api.apify.com/v2/next\r\n", "/v2/next\r\n", "https://api.apify.com/v2/next\t"):
+        fp = io.BytesIO(b"")
+        with pytest.raises(GateError) as exc_redir:
+            _SSRFRedirectHandler().redirect_request(orig_req, fp, 302, "Found", Message(), bad_loc)
+        assert exc_redir.value.code == "SSRF_INVALID_URL"
+        assert fp.closed is True
+
+    fp_ok = io.BytesIO(b"")
+    try:
+        redirected = _SSRFRedirectHandler().redirect_request(
+            orig_req,
+            fp_ok,
+            302,
+            "Found",
+            Message(),
+            "  https://api.apify.com/v2/next  ",
+        )
+        assert redirected is not None
+        assert redirected.full_url == "https://api.apify.com/v2/next"
+    finally:
+        fp_ok.close()

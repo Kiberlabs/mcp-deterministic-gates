@@ -17,16 +17,57 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from mcp_deterministic_gates.models import GateError, GateRunResult, _resolve_https_url, validate_https_url
+from mcp_deterministic_gates.models import (
+    GateError,
+    GateRunResult,
+    _RAW_CONTROL_RE,
+    _resolve_https_url,
+    validate_https_url,
+)
 from mcp_deterministic_gates.tools import TOOLS_BY_NAME, _validate_tool_args_dict, validate_tool_arguments
 
 DEFAULT_APIFY_BASE_URL = "https://api.apify.com"
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB cap on live Apify responses
 _ACTOR_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+_BEARER_RE = re.compile(r"(?i)(Bearer\s+)\S+")
+_APIFY_KEY_RE = re.compile(r"apify_api_[A-Za-z0-9_-]+")
 _COMPACT_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 _COMPACT_ENCODE = _COMPACT_ENCODER.encode
 _PINNED_IPS: contextvars.ContextVar[dict[tuple[str, int], tuple[str, ...]] | None] = (
     contextvars.ContextVar("_pinned_ips", default=None)
 )
+
+
+def _scrub_token(text: str, token: str) -> str:
+    """Redact raw token, URL-encoded token, Bearer values, Apify keys, and truncated token tails."""
+    if not text:
+        return ""
+    if token:
+        text = text.replace(token, "[REDACTED]")
+        quoted = urllib.parse.quote(token, safe="")
+        if quoted != token:
+            text = text.replace(quoted, "[REDACTED]")
+        if len(token) >= 8:
+            for prefix_len in range(len(token) - 1, 5, -1):
+                if text.endswith(token[:prefix_len]):
+                    text = text[:-prefix_len] + "[REDACTED]"
+                    break
+    text = _BEARER_RE.sub(r"\1[REDACTED]", text)
+    text = _APIFY_KEY_RE.sub("[REDACTED]", text)
+    return text
+
+
+def _read_bounded_bytes(stream: Any, max_bytes: int) -> tuple[bytes, bool]:
+    """Read at most max_bytes + 1 bytes from stream; return (data, exceeded)."""
+    try:
+        data = stream.read(max_bytes + 1)
+    except TypeError:
+        data = stream.read()
+    if not isinstance(data, (bytes, bytearray)):
+        raise GateError("Apify returned non-bytes response body", code="INVALID_RESPONSE")
+    if len(data) > max_bytes:
+        return bytes(data[:max_bytes]), True
+    return bytes(data), False
 
 
 def _reject_constant(token: str) -> Any:
@@ -133,15 +174,20 @@ class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
-        resolved = urllib.parse.urljoin(req.full_url, newurl)
         try:
+            if not isinstance(newurl, str) or _RAW_CONTROL_RE.search(newurl):
+                raise GateError(
+                    "redirect_url contains invalid control characters, whitespace, or exceeds length limit",
+                    code="SSRF_INVALID_URL",
+                )
+            resolved = urllib.parse.urljoin(req.full_url, newurl)
             orig_parts = urllib.parse.urlsplit(req.full_url)
             expected_origin = (
                 orig_parts.scheme.lower(),
                 (orig_parts.hostname or "").rstrip(".").lower(),
                 orig_parts.port or 443,
             )
-            _, next_host, next_port, next_ips = _resolve_https_url(
+            cleaned_url, next_host, next_port, next_ips = _resolve_https_url(
                 resolved,
                 field_name="redirect_url",
                 expected_origin=expected_origin,
@@ -156,7 +202,7 @@ class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
         pinned_map = _PINNED_IPS.get()
         if pinned_map is not None:
             pinned_map[(next_host, next_port)] = next_ips
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
+        return super().redirect_request(req, fp, code, msg, headers, cleaned_url)
 
 
 def _build_safe_opener() -> urllib.request.OpenerDirector:
@@ -215,7 +261,9 @@ def normalize_actor_id(actor_id: str) -> str:
     """Normalize an Apify Actor identifier (`user/actor` -> `user~actor`) safely."""
     if not isinstance(actor_id, str):
         raise GateError("actor_id must be a string", code="INVALID_ACTOR_ID")
-    cleaned = actor_id.strip()
+    if _RAW_CONTROL_RE.search(actor_id):
+        raise GateError("actor_id contains invalid control characters", code="INVALID_ACTOR_ID")
+    cleaned = actor_id.strip(" ")
     if not cleaned:
         raise GateError("actor_id cannot be empty", code="INVALID_ACTOR_ID")
     if len(cleaned) <= 256:
@@ -433,19 +481,36 @@ class ApifyGateClient:
                 "offline_demo=True / MCP_GATES_OFFLINE_DEMO=1 / --demo explicitly.",
                 code="MISSING_APIFY_TOKEN",
             )
+        if _RAW_CONTROL_RE.search(token):
+            raise GateError("APIFY_TOKEN contains invalid control characters", code="INVALID_CONFIG")
         return token
 
     def build_run_url(self, actor_id: str) -> str:
         return _build_run_url_cached(self.base_url, actor_id, self.timeout_seconds, self.memory_mbytes)
 
     @staticmethod
-    def _validate_endpoint_overrides(arguments: dict[str, Any]) -> None:
-        val = arguments.get("customEndpointUrl")
-        if isinstance(val, str) and val.strip():
-            validate_https_url(val, field_name="customEndpointUrl")
-        val2 = arguments.get("sourceEndpointUrl")
-        if isinstance(val2, str) and val2.strip():
-            validate_https_url(val2, field_name="sourceEndpointUrl")
+    def _validate_endpoint_overrides(arguments: dict[str, Any]) -> dict[str, Any]:
+        updated = arguments
+        for key in ("customEndpointUrl", "sourceEndpointUrl"):
+            val = updated.get(key)
+            if not isinstance(val, str) or not val:
+                continue
+            if _RAW_CONTROL_RE.search(val):
+                raise GateError(
+                    f"{key} contains invalid control characters, whitespace, or exceeds length limit",
+                    code="SSRF_INVALID_URL",
+                )
+            if not val.strip(" "):
+                if updated is arguments:
+                    updated = dict(arguments)
+                updated[key] = ""
+                continue
+            cleaned = validate_https_url(val, field_name=key)
+            if cleaned != val:
+                if updated is arguments:
+                    updated = dict(arguments)
+                updated[key] = cleaned
+        return updated
 
     def run_tool(self, tool_name: str, arguments: dict[str, Any] | None = None) -> GateRunResult:
         """Validate arguments + SSRF overrides and execute the target Apify Actor."""
@@ -455,7 +520,7 @@ class ApifyGateClient:
 
         validated_args = _validate_tool_args_dict(tool_name, arguments)
         if validated_args:
-            self._validate_endpoint_overrides(validated_args)
+            validated_args = self._validate_endpoint_overrides(validated_args)
 
         if self.is_offline_demo():
             return GateRunResult(
@@ -513,7 +578,12 @@ class ApifyGateClient:
                         code="UPSTREAM_ERROR",
                         status_code=status,
                     )
-                raw_bytes = response.read()
+                raw_bytes, exceeded = _read_bounded_bytes(response, _MAX_RESPONSE_BYTES)
+                if exceeded:
+                    raise GateError(
+                        f"Apify response exceeded {_MAX_RESPONSE_BYTES} byte limit",
+                        code="RESPONSE_TOO_LARGE",
+                    )
         except urllib.error.HTTPError as exc:
             raise self._map_http_error(exc, token) from exc
         except (TimeoutError, socket.timeout) as exc:
@@ -528,7 +598,10 @@ class ApifyGateClient:
                     f"Apify synchronous run timed out after {self.timeout_seconds}s",
                     code="TIMEOUT",
                 ) from exc
-            msg = str(reason).replace(token, "[REDACTED]")
+            msg = _scrub_token(str(reason), token)
+            raise GateError(f"Apify network error: {msg}", code="NETWORK_ERROR") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            msg = _scrub_token(str(exc), token)
             raise GateError(f"Apify network error: {msg}", code="NETWORK_ERROR") from exc
 
         try:
@@ -559,18 +632,24 @@ class ApifyGateClient:
     @staticmethod
     def _map_http_error(exc: urllib.error.HTTPError, token: str) -> GateError:
         code = int(exc.code)
-        detail = ""
+        raw_detail = ""
+        read_limit = max(4096, len(token.encode("utf-8")) + 1536)
         try:
             if exc.fp is not None:
-                detail = exc.fp.read().decode("utf-8", errors="replace")[:300]
-        except OSError:
-            detail = ""
+                try:
+                    raw_bytes = exc.fp.read(read_limit)
+                except TypeError:
+                    raw_bytes = exc.fp.read()
+                if isinstance(raw_bytes, (bytes, bytearray)):
+                    raw_detail = bytes(raw_bytes[:read_limit]).decode("utf-8", errors="replace")
+        except (http.client.HTTPException, OSError):
+            raw_detail = ""
         finally:
             try:
                 exc.close()
             except Exception:
                 pass
-        detail = detail.replace(token, "[REDACTED]").strip()
+        detail = _scrub_token(raw_detail, token)[:300].strip()
         suffix = f": {detail}" if detail else ""
 
         if code == 402:

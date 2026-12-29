@@ -10,7 +10,14 @@ import socket
 from typing import Any
 from urllib.parse import urlsplit
 
+_RAW_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _CONTROL_OR_SPACE_RE = re.compile(r"[\x00-\x20\x7f\\]")
+_BLOCKED_IPV6_NETWORKS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+    ipaddress.IPv6Network("::ffff:0:0/96"),
+    ipaddress.IPv6Network("::ffff:0:0:0/96"),
+)
 _BLOCKED_EXACT_HOSTS = frozenset(
     {
         "localhost",
@@ -101,7 +108,9 @@ class GateRunResult:
 def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Return True iff the IP address is globally routable and non-internal."""
     if isinstance(ip, ipaddress.IPv6Address):
-        if ip.ipv4_mapped is not None and not _is_public_ip(ip.ipv4_mapped):
+        if ip.is_site_local:
+            return False
+        if any(ip in net for net in _BLOCKED_IPV6_NETWORKS):
             return False
         if ip.sixtofour is not None and not _is_public_ip(ip.sixtofour):
             return False
@@ -282,11 +291,11 @@ def _validate_url_static(cleaned: str) -> tuple[str, int | None, bool, str | Non
 
 @lru_cache(maxsize=256)
 def _is_public_ip_str(ip_str: str) -> bool:
-    """Return True iff ip_str parses as a globally routable IP (or non-IP fallback)."""
+    """Return True iff ip_str parses as a globally routable IP (fails closed)."""
     try:
         resolved_ip = ipaddress.ip_address(ip_str)
     except ValueError:
-        return True
+        return False
     return _is_public_ip(resolved_ip)
 
 
@@ -300,7 +309,13 @@ def _resolve_https_url(
     if not isinstance(url, str):
         raise GateError(f"{field_name} must be a string", code="SSRF_INVALID_URL")
 
-    cleaned = url.strip()
+    if len(url) > 4096 or _RAW_CONTROL_RE.search(url):
+        raise GateError(
+            f"{field_name} contains invalid control characters, whitespace, or exceeds length limit",
+            code="SSRF_INVALID_URL",
+        )
+
+    cleaned = url.strip(" ")
     if not cleaned:
         raise GateError(f"{field_name} cannot be empty", code="SSRF_INVALID_URL")
     if len(cleaned) > 2048:
@@ -340,9 +355,17 @@ def _resolve_https_url(
     resolved_ips: list[str] = []
     seen_ips: set[str] = set()
     for info in addr_infos:
+        if info[0] not in (socket.AF_INET, socket.AF_INET6):
+            raise GateError(
+                f"{field_name} resolved to an unsupported address family ({info[0]})",
+                code="SSRF_DNS_REBIND_BLOCKED",
+            )
         sockaddr = info[4]
         if not sockaddr:
-            continue
+            raise GateError(
+                f"{field_name} resolved to an empty socket address",
+                code="SSRF_DNS_REBIND_BLOCKED",
+            )
         raw_ip = sockaddr[0]
         ip_str = raw_ip if isinstance(raw_ip, str) else str(raw_ip)
         if "%" in ip_str:

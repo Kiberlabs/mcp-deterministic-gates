@@ -116,24 +116,50 @@ def test_unknown_argument_and_unknown_tool_rejected() -> None:
     assert exc2.value.code == "UNKNOWN_TOOL"
 
 
-def test_zero_pii_or_r3_strings_in_repo() -> None:
-    forbidden = (
-        "chrome_flow_profile",
-        "camoufox_gemini",
-        "robo_overnight_cleaner",
-        "outlook_token_cache",
-        "kiberlabs.business@outlook.com",
+def test_zero_pii_or_secrets_in_repo() -> None:
+    personal_email_re = re.compile(
+        r"[A-Za-z0-9._%+-]+@(?:outlook|gmail|hotmail|live|yahoo|icloud|protonmail)\.[A-Za-z]{2,}",
+        re.IGNORECASE,
     )
-    phone_re = re.compile(r"\+34\s?6\d{2}")
-    for path in list((REPO_ROOT / "src").rglob("*.py")) + [
-        REPO_ROOT / "README.md",
-        REPO_ROOT / "pyproject.toml",
-        REPO_ROOT / "server.json",
-    ]:
+    local_path_re = re.compile(
+        r"(?:[A-Za-z]:\\+Users\\+|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)",
+        re.IGNORECASE,
+    )
+    phone_re = re.compile(r"\+34[\s-]?[67]\d{2}[\s-]?\d{3}[\s-]?\d{3}\b")
+    apify_token_re = re.compile(r"\bapify_api_[A-Za-z0-9_-]{8,}\b")
+    generic_secret_re = re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b")
+
+    scanned_paths = (
+        list((REPO_ROOT / "src").rglob("*.py"))
+        + list((REPO_ROOT / "tests").rglob("*.py"))
+        + list((REPO_ROOT / ".github").rglob("*.yml"))
+        + [
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "pyproject.toml",
+            REPO_ROOT / "server.json",
+        ]
+    )
+    assert any(p.name == "test_tools_schema.py" for p in scanned_paths)
+    assert any(p.name == "client.py" for p in scanned_paths)
+
+    patterns = (
+        ("personal email", personal_email_re),
+        ("local user path", local_path_re),
+        ("phone number", phone_re),
+        ("apify_api_ token", apify_token_re),
+        ("hardcoded secret token", generic_secret_re),
+    )
+    # Self-check that every detector catches its target pattern.
+    assert personal_email_re.search("alice" + "@outlook.com")
+    assert personal_email_re.search("bob" + "@gmail.com")
+    assert local_path_re.search("C:" + "\\Users\\" + "dev\\repo")
+    assert phone_re.search("+34 " + "612345678")
+    assert apify_token_re.search("apify_" + "api_" + "1234567890")
+
+    for path in scanned_paths:
         content = path.read_text(encoding="utf-8")
-        for token in forbidden:
-            assert token not in content, f"Forbidden token {token} found in {path}"
-        assert not phone_re.search(content), f"Phone pattern found in {path}"
+        for label, pattern in patterns:
+            assert not pattern.search(content), f"Forbidden {label} found in {path}"
 
 
 def test_mcp_registry_server_json_and_apify_store_links() -> None:
