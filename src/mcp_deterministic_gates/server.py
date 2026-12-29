@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from functools import lru_cache
+from collections.abc import Iterator
+from functools import lru_cache, partial
 import json
 import logging
+import math
 import sys
 from typing import Any, TextIO
 
@@ -29,8 +31,12 @@ INVALID_PARAMS = -32602
 
 logger = logging.getLogger("mcp_deterministic_gates")
 
-_JSON_LOADS = json.loads
-_COMPACT_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
+def _reject_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+
+_JSON_LOADS = partial(json.loads, parse_constant=_reject_constant)
+_COMPACT_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 _COMPACT_ENCODE = _COMPACT_ENCODER.encode
 _MISSING = object()
 
@@ -98,13 +104,61 @@ def _configure_stderr_logging() -> None:
     logger.propagate = False
 
 
-def _reconfigure_utf8(stream: TextIO) -> None:
+def _reconfigure_utf8(
+    stream: TextIO,
+    *,
+    errors: str = "strict",
+    newline: str | None = None,
+) -> None:
     reconf = getattr(stream, "reconfigure", None)
     if callable(reconf):
         try:
-            reconf(encoding="utf-8", errors="replace")
+            if newline is not None:
+                reconf(encoding="utf-8", errors=errors, newline=newline)
+            else:
+                reconf(encoding="utf-8", errors=errors)
         except (OSError, ValueError):
             pass
+
+
+def _iter_strict_lines(in_stream: TextIO) -> Iterator[str | None]:
+    """Yield decoded UTF-8 lines, or None when an input line fails strict UTF-8 decoding."""
+    raw_buf = getattr(in_stream, "buffer", None)
+    if raw_buf is not None and callable(getattr(raw_buf, "readline", None)):
+        readline_bytes = raw_buf.readline
+        while True:
+            raw_bytes = readline_bytes()
+            if not raw_bytes:
+                break
+            try:
+                yield raw_bytes.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                yield None
+        return
+
+    readline = getattr(in_stream, "readline", None)
+    if callable(readline):
+        while True:
+            try:
+                raw_line = readline()
+            except UnicodeDecodeError:
+                yield None
+                continue
+            if not raw_line:
+                break
+            yield raw_line
+        return
+
+    iterator = iter(in_stream)
+    while True:
+        try:
+            raw_line = next(iterator)
+        except StopIteration:
+            break
+        except UnicodeDecodeError:
+            yield None
+            continue
+        yield raw_line
 
 
 def _jsonrpc_result(req_id: str | int | float, result: dict[str, Any]) -> dict[str, Any]:
@@ -123,8 +177,23 @@ def _jsonrpc_error(
     return {"jsonrpc": "2.0", "id": req_id, "error": err}
 
 
+_UTF8_PARSE_ERROR_NDJSON = (
+    _COMPACT_ENCODE(_jsonrpc_error(None, PARSE_ERROR, "Parse error: invalid UTF-8 input")) + "\n"
+)
+_SURROGATE_PARSE_ERROR_NDJSON = (
+    _COMPACT_ENCODE(
+        _jsonrpc_error(None, PARSE_ERROR, "Parse error: non-UTF-8 surrogate codepoints")
+    )
+    + "\n"
+)
+
+
 def _is_valid_id(val: Any) -> bool:
-    return isinstance(val, (str, int, float)) and not isinstance(val, bool)
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, float):
+        return math.isfinite(val)
+    return isinstance(val, (str, int))
 
 
 class MCPServer:
@@ -159,14 +228,10 @@ class MCPServer:
             )
 
         if payload.get("jsonrpc") != "2.0":
-            if not has_id:
-                return None
             return _jsonrpc_error(req_id, INVALID_REQUEST, "Invalid Request: 'jsonrpc' must be '2.0'")
 
         method = payload.get("method")
         if not isinstance(method, str) or not method:
-            if not has_id:
-                return None
             return _jsonrpc_error(req_id, INVALID_REQUEST, "Invalid Request: 'method' must be a non-empty string")
 
         params = payload.get("params", _MISSING)
@@ -310,8 +375,6 @@ class MCPServer:
             )
 
         if payload.get("jsonrpc") != "2.0":
-            if not has_id:
-                return None
             return (
                 _COMPACT_ENCODE(_jsonrpc_error(req_id, INVALID_REQUEST, "Invalid Request: 'jsonrpc' must be '2.0'"))
                 + "\n"
@@ -319,8 +382,6 @@ class MCPServer:
 
         method = payload.get("method")
         if not isinstance(method, str) or not method:
-            if not has_id:
-                return None
             return (
                 _COMPACT_ENCODE(
                     _jsonrpc_error(req_id, INVALID_REQUEST, "Invalid Request: 'method' must be a non-empty string")
@@ -415,8 +476,8 @@ class MCPServer:
         """Run the NDJSON stdio loop until EOF."""
         in_stream = stdin if stdin is not None else sys.stdin
         out_stream = stdout if stdout is not None else sys.stdout
-        _reconfigure_utf8(in_stream)
-        _reconfigure_utf8(out_stream)
+        _reconfigure_utf8(in_stream, errors="strict")
+        _reconfigure_utf8(out_stream, errors="strict", newline="\n")
 
         fast_dispatch = type(self).handle_line is MCPServer.handle_line
         write = out_stream.write
@@ -424,22 +485,36 @@ class MCPServer:
 
         if fast_dispatch:
             handle_ndjson = self._handle_line_ndjson
-            for raw_line in in_stream:
+            for raw_line in _iter_strict_lines(in_stream):
+                if raw_line is None:
+                    write(_UTF8_PARSE_ERROR_NDJSON)
+                    flush()
+                    continue
                 if not raw_line or raw_line.isspace():
                     continue
                 encoded = handle_ndjson(raw_line)
                 if encoded is not None:
-                    write(encoded)
+                    try:
+                        write(encoded)
+                    except UnicodeEncodeError:
+                        write(_SURROGATE_PARSE_ERROR_NDJSON)
                     flush()
         else:
-            for raw_line in in_stream:
+            for raw_line in _iter_strict_lines(in_stream):
+                if raw_line is None:
+                    write(_UTF8_PARSE_ERROR_NDJSON)
+                    flush()
+                    continue
                 stripped = raw_line.strip()
                 if not stripped:
                     continue
                 response = self.handle_line(stripped)
                 if response is None:
                     continue
-                write(_COMPACT_ENCODE(response) + "\n")
+                try:
+                    write(_COMPACT_ENCODE(response) + "\n")
+                except UnicodeEncodeError:
+                    write(_SURROGATE_PARSE_ERROR_NDJSON)
                 flush()
         return 0
 
@@ -479,7 +554,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     _configure_stderr_logging()
-    _reconfigure_utf8(sys.stdout)
+    _reconfigure_utf8(sys.stdout, errors="strict", newline="\n")
     parser = _build_parser()
     args = parser.parse_args(argv)
 

@@ -103,7 +103,7 @@ TOOL_SPECS: tuple[ActorToolSpec, ...] = (
                 "invoices": {
                     "type": "array",
                     "description": "Batch of invoice audit envelopes, raw invoice JSON objects, or XML/OCR strings.",
-                    "items": {"type": ["object", "string"]},
+                    "items": {"anyOf": [{"type": "object"}, {"type": "string"}]},
                 },
                 "singleInvoice": {
                     "type": "string",
@@ -122,9 +122,12 @@ TOOL_SPECS: tuple[ActorToolSpec, ...] = (
                 },
                 "approvedVendors": {
                     "type": "array",
-                    "description": "Approved supplier VAT/NIF whitelist.",
+                    "description": (
+                        "Optional approved supplier VAT/NIF whitelist "
+                        "(examples: 'ESB12345674', 'DE123456789')."
+                    ),
                     "items": {"type": "string"},
-                    "default": ["ESB12345674", "DE123456789"],
+                    "default": [],
                 },
                 "priorInvoices": {
                     "type": "array",
@@ -284,7 +287,7 @@ TOOL_SPECS: tuple[ActorToolSpec, ...] = (
                 "leads": {
                     "type": "array",
                     "description": "Array of inbound lead message objects or raw message strings.",
-                    "items": {"type": ["object", "string"]},
+                    "items": {"anyOf": [{"type": "object"}, {"type": "string"}]},
                 },
                 "singleMessage": {
                     "type": "string",
@@ -527,13 +530,26 @@ def _compile_field_validator(schema: dict[str, Any]) -> _FieldValidator:
     expected_type = str(schema.get("type", ""))
     item_mode = _ITEM_NONE
     if expected_type == "array":
-        allowed = schema.get("items", {}).get("type")
+        items_schema = schema.get("items", {})
+        allowed = items_schema.get("type")
         if allowed == "object":
             item_mode = _ITEM_OBJECT
         elif allowed == "string":
             item_mode = _ITEM_STRING
         elif isinstance(allowed, list):
             item_mode = _ITEM_OBJECT_OR_STRING
+        elif isinstance(items_schema.get("anyOf"), list):
+            any_types = {
+                branch.get("type")
+                for branch in items_schema["anyOf"]
+                if isinstance(branch, dict)
+            }
+            if any_types == {"object", "string"}:
+                item_mode = _ITEM_OBJECT_OR_STRING
+            elif any_types == {"object"}:
+                item_mode = _ITEM_OBJECT
+            elif any_types == {"string"}:
+                item_mode = _ITEM_STRING
 
     enum_raw = schema.get("enum")
     enum_set = frozenset(enum_raw) if enum_raw is not None else None

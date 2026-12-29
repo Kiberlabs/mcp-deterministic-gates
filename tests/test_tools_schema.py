@@ -160,3 +160,33 @@ def test_number_validator_rejects_huge_ints_and_non_finite_floats(bad_val: int |
     with pytest.raises(GateError) as exc:
         validate_tool_arguments("eu_invoice_verifactu_gate", {"priceTolerancePct": bad_val})
     assert exc.value.code == "INVALID_PARAMS"
+
+
+def test_approved_vendors_default_is_empty_and_union_items_use_anyof() -> None:
+    inv_props = TOOLS_BY_NAME["eu_invoice_verifactu_gate"].input_schema["properties"]
+    assert inv_props["approvedVendors"]["default"] == []
+    assert "ESB12345674" in inv_props["approvedVendors"]["description"]
+    assert "DE123456789" in inv_props["approvedVendors"]["description"]
+
+    expected_anyof = {"anyOf": [{"type": "object"}, {"type": "string"}]}
+    assert inv_props["invoices"]["items"] == expected_anyof
+    lead_props = TOOLS_BY_NAME["b2b_lead_triage_gdpr_gate"].input_schema["properties"]
+    assert lead_props["leads"]["items"] == expected_anyof
+
+    # Ensure zero array-valued "type" keywords exist anywhere in the 5 schemas (OpenAPI 3.0 portability).
+    for tool_def in TOOL_DEFINITIONS:
+        for prop_schema in tool_def["inputSchema"]["properties"].values():
+            assert not isinstance(prop_schema.get("type"), list)
+            items = prop_schema.get("items")
+            if isinstance(items, dict):
+                assert not isinstance(items.get("type"), list)
+
+    # Ensure validator still enforces object|string on anyOf items.
+    validate_tool_arguments("eu_invoice_verifactu_gate", {"invoices": [{"id": "INV-1"}, "<Invoice/>"]})
+    validate_tool_arguments("b2b_lead_triage_gdpr_gate", {"leads": [{"text": "hi"}, "hola"]})
+    with pytest.raises(GateError) as exc1:
+        validate_tool_arguments("eu_invoice_verifactu_gate", {"invoices": [123]})
+    assert exc1.value.code == "INVALID_PARAMS"
+    with pytest.raises(GateError) as exc2:
+        validate_tool_arguments("b2b_lead_triage_gdpr_gate", {"leads": [True]})
+    assert exc2.value.code == "INVALID_PARAMS"

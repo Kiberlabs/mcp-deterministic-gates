@@ -562,3 +562,180 @@ def test_normalize_actor_id_rejects_embedded_newlines(bad_id: str) -> None:
     with pytest.raises(GateError) as exc2:
         ApifyGateClient(offline_demo=True).build_run_url(bad_id)
     assert exc2.value.code == "INVALID_ACTOR_ID"
+
+
+def test_safe_opener_registers_only_https_redirect_and_error_handlers() -> None:
+    from mcp_deterministic_gates.client import _PinnedHTTPSHandler, _SAFE_OPENER, _SSRFRedirectHandler
+
+    handler_types = tuple(type(h) for h in _SAFE_OPENER.handlers)
+    assert _PinnedHTTPSHandler in handler_types
+    assert _SSRFRedirectHandler in handler_types
+    assert urllib.request.HTTPErrorProcessor in handler_types
+    assert urllib.request.HTTPDefaultErrorHandler in handler_types
+    assert urllib.request.UnknownHandler in handler_types
+
+    forbidden = (
+        urllib.request.HTTPHandler,
+        urllib.request.FTPHandler,
+        urllib.request.FileHandler,
+        urllib.request.DataHandler,
+        urllib.request.ProxyHandler,
+    )
+    for handler in _SAFE_OPENER.handlers:
+        assert not isinstance(handler, forbidden), f"Unexpected handler registered: {type(handler)}"
+
+    for non_https_url in (
+        "http://example.com/",
+        "file:///etc/passwd",
+        "ftp://example.com/resource",
+        "data:text/plain,hello",
+    ):
+        with pytest.raises(urllib.error.URLError):
+            _SAFE_OPENER.open(non_https_url)
+
+
+def test_pinned_https_connection_enforces_shared_monotonic_deadline_across_multi_ip_failover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp_deterministic_gates.client import _PINNED_IPS, _PinnedHTTPSConnection
+
+    # Scenario 1: 4 pinned IPs with timeout=12.0s; first 3 blackhole, 4th connects within shared budget.
+    now = 100.0
+    dial_attempts: list[tuple[tuple[str, int], float]] = []
+
+    def fake_monotonic() -> float:
+        return now
+
+    class _FakeSock:
+        def __init__(self) -> None:
+            self.timeouts: list[float | None] = []
+            self.closed = False
+
+        def setsockopt(self, *args: Any) -> None:
+            return None
+
+        def settimeout(self, val: float | None) -> None:
+            self.timeouts.append(val)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeSSLContext:
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+
+        def wrap_socket(self, sock: Any, server_hostname: str | None = None) -> Any:
+            return sock
+
+    good_sock = _FakeSock()
+
+    def failover_create_connection(
+        address: tuple[str, int],
+        timeout: Any = None,
+        source_address: Any = None,
+    ) -> _FakeSock:
+        nonlocal now
+        dial_attempts.append((address, float(timeout)))
+        if address[0] != "93.184.216.34":
+            now += float(timeout)
+            raise TimeoutError("blackholed IP")
+        now += 0.25
+        return good_sock
+
+    monkeypatch.setattr("mcp_deterministic_gates.client.time.monotonic", fake_monotonic)
+    monkeypatch.setattr(socket, "create_connection", failover_create_connection)
+
+    token = _PINNED_IPS.set(
+        {
+            ("multi.example.com", 443): (
+                "2001:db8::1",
+                "2001:db8::2",
+                "2001:db8::3",
+                "93.184.216.34",
+            )
+        }
+    )
+    try:
+        conn = _PinnedHTTPSConnection("multi.example.com", 443, timeout=12.0, context=_FakeSSLContext())  # type: ignore[arg-type]
+        conn.connect()
+    finally:
+        _PINNED_IPS.reset(token)
+
+    assert [ip for (ip, _), _ in dial_attempts] == [
+        "2001:db8::1",
+        "2001:db8::2",
+        "2001:db8::3",
+        "93.184.216.34",
+    ]
+    assert [t for _, t in dial_attempts] == pytest.approx([3.0, 3.0, 3.0, 3.0])
+    assert now - 100.0 <= 12.0
+    assert good_sock.timeouts == pytest.approx([2.75, 12.0])
+
+    # Scenario 2: Shared deadline expires mid-failover; remaining IPs are never dialed.
+    now = 200.0
+    dialed_ips: list[str] = []
+
+    def slow_fail_create_connection(
+        address: tuple[str, int],
+        timeout: Any = None,
+        source_address: Any = None,
+    ) -> Any:
+        nonlocal now
+        dialed_ips.append(address[0])
+        now += 6.0
+        raise OSError("network unreachable")
+
+    monkeypatch.setattr(socket, "create_connection", slow_fail_create_connection)
+    token2 = _PINNED_IPS.set(
+        {("slow.example.com", 443): ("2001:db8::1", "2001:db8::2", "93.184.216.34")}
+    )
+    try:
+        conn2 = _PinnedHTTPSConnection("slow.example.com", 443, timeout=10.0, context=_FakeSSLContext())  # type: ignore[arg-type]
+        with pytest.raises(TimeoutError):
+            conn2.connect()
+    finally:
+        _PINNED_IPS.reset(token2)
+
+    assert dialed_ips == ["2001:db8::1", "2001:db8::2"]
+
+    # Scenario 3: Proxy tunneling stays explicitly blocked.
+    conn3 = _PinnedHTTPSConnection("multi.example.com", 443, timeout=10.0, context=_FakeSSLContext())  # type: ignore[arg-type]
+    conn3.set_tunnel("proxy.example.com", 8080)
+    with pytest.raises(GateError) as exc_proxy:
+        conn3.connect()
+    assert exc_proxy.value.code == "SSRF_PROXY_BLOCKED"
+
+
+@pytest.mark.parametrize("raw_body", [b'[{"val": NaN}]', b'[{"val": Infinity}]', b'[{"val": 1e309}]'])
+def test_client_rejects_non_finite_json_in_requests_and_upstream_responses(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_body: bytes,
+) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+
+    class _RawResp:
+        status = 200
+
+        def read(self) -> bytes:
+            return raw_body
+
+        def __enter__(self) -> _RawResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: _RawResp())
+    client = ApifyGateClient(token="apify_tok", base_url="https://api.apify.com", offline_demo=False)
+
+    with pytest.raises(GateError) as exc_req:
+        client.run_tool("eu_invoice_verifactu_gate", {"purchaseOrder": {"total": float("nan")}})
+    assert exc_req.value.code == "INVALID_PARAMS"
+
+    with pytest.raises(GateError) as exc_resp:
+        client.run_tool("eu_invoice_verifactu_gate", {})
+    assert exc_resp.value.code == "INVALID_RESPONSE"

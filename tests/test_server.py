@@ -379,3 +379,126 @@ def test_stdio_handles_deep_nesting_huge_json_int_and_number_overflow_without_cr
 
     monkeypatch.undo()
     assert main(["--demo", "eu_invoice_verifactu_gate", "--input-json", "9" * 5000]) == 2
+
+
+def test_rejects_non_finite_ids_and_non_standard_json_constants() -> None:
+    from mcp_deterministic_gates.server import _COMPACT_ENCODER
+
+    assert _COMPACT_ENCODER.allow_nan is False
+
+    def _strict_reject(token: str) -> Any:
+        raise AssertionError(f"Emitted non-RFC-8259 JSON constant: {token}")
+
+    server = MCPServer(ApifyGateClient(offline_demo=True))
+    cases = [
+        ('{"jsonrpc":"2.0","id":1e309,"method":"ping"}', INVALID_REQUEST),
+        ('{"jsonrpc":"2.0","id":-1e309,"method":"ping"}', INVALID_REQUEST),
+        ('{"jsonrpc":"2.0","id":NaN,"method":"ping"}', PARSE_ERROR),
+        ('{"jsonrpc":"2.0","id":Infinity,"method":"ping"}', PARSE_ERROR),
+        ('{"jsonrpc":"2.0","id":-Infinity,"method":"ping"}', PARSE_ERROR),
+    ]
+    stdin_lines = [raw for raw, _ in cases] + [
+        '{"jsonrpc":"2.0","id":1.5,"method":"ping"}',
+        '{"jsonrpc":"2.0","id":99,"method":"ping"}',
+    ]
+    stdout = io.StringIO()
+    assert server.serve_stdio(stdin=io.StringIO("\n".join(stdin_lines) + "\n"), stdout=stdout) == 0
+
+    raw_out_lines = stdout.getvalue().splitlines()
+    assert len(raw_out_lines) == len(stdin_lines)
+    parsed = [json.loads(line, parse_constant=_strict_reject) for line in raw_out_lines]
+
+    for idx, (raw_in, expected_code) in enumerate(cases):
+        assert parsed[idx]["id"] is None
+        assert parsed[idx]["error"]["code"] == expected_code
+        # handle_line() path must match _handle_line_ndjson().
+        direct = server.handle_line(raw_in)
+        assert direct is not None
+        assert direct["id"] is None
+        assert direct["error"]["code"] == expected_code
+
+    assert parsed[-2] == {"jsonrpc": "2.0", "id": 1.5, "result": {}}
+    assert parsed[-1] == {"jsonrpc": "2.0", "id": 99, "result": {}}
+    assert main(["--demo", "eu_invoice_verifactu_gate", "--input-json", '{"priceTolerancePct":NaN}']) == 2
+
+
+def test_malformed_objects_without_id_return_invalid_request_while_notifications_stay_silent() -> None:
+    server = MCPServer(ApifyGateClient(offline_demo=True))
+    malformed = [
+        "{}",
+        json.dumps({"jsonrpc": "1.0", "method": "ping"}),
+        json.dumps({"jsonrpc": "2.0"}),
+        json.dumps({"jsonrpc": "2.0", "method": ""}),
+        json.dumps({"jsonrpc": "2.0", "method": 1, "params": "bar"}),
+    ]
+    for raw in malformed:
+        direct = server.handle_line(raw)
+        assert direct is not None
+        assert direct["id"] is None
+        assert direct["error"]["code"] == INVALID_REQUEST
+
+        ndjson = server._handle_line_ndjson(raw)
+        assert ndjson is not None
+        decoded = json.loads(ndjson)
+        assert decoded["id"] is None
+        assert decoded["error"]["code"] == INVALID_REQUEST
+
+    # Structurally valid notifications without "id" still emit 0 bytes.
+    valid_notifications = [
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 9}}),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/custom"}),
+    ]
+    responses = _run_ndjson(server, malformed + valid_notifications)
+    assert len(responses) == len(malformed)
+    assert all(r["id"] is None and r["error"]["code"] == INVALID_REQUEST for r in responses)
+
+
+def test_stdio_strict_utf8_input_and_lf_only_output_without_crashing() -> None:
+    server = MCPServer(ApifyGateClient(offline_demo=True))
+    raw_in = io.BytesIO(
+        b'{"jsonrpc":"2.0","id":1,"method":"ping","bad":"\xff\xfe"}\n'
+        b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+    )
+    in_wrapper = io.TextIOWrapper(raw_in, encoding="utf-8", errors="replace")
+    raw_out = io.BytesIO()
+    out_wrapper = io.TextIOWrapper(raw_out, encoding="utf-8", errors="replace", newline="\r\n")
+
+    assert server.serve_stdio(stdin=in_wrapper, stdout=out_wrapper) == 0
+    assert in_wrapper.errors == "strict"
+    assert out_wrapper.errors == "strict"
+    out_wrapper.flush()
+
+    out_bytes = raw_out.getvalue()
+    assert b"\r\n" not in out_bytes
+    lines = out_bytes.decode("utf-8", errors="strict").splitlines()
+    assert len(lines) == 2
+    r0, r1 = (json.loads(line) for line in lines)
+    assert r0["id"] is None
+    assert r0["error"]["code"] == PARSE_ERROR
+    assert r1 == {"jsonrpc": "2.0", "id": 2, "result": {}}
+
+    # Verify real subprocess stdio pipe: strict UTF-8 recovery, surrogate resilience, and LF-only output.
+    env = dict(os.environ)
+    env["MCP_GATES_OFFLINE_DEMO"] = "1"
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    proc = subprocess.run(
+        [sys.executable, "-m", "mcp_deterministic_gates.server", "--stdio"],
+        input=(
+            b'{"bad":"\xff"}\n'
+            b'{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}\n'
+            b'{"jsonrpc":"2.0","id":7,"method":"ping"}\n'
+        ),
+        capture_output=True,
+        env=env,
+        cwd=str(REPO_ROOT),
+        timeout=15,
+        check=True,
+    )
+    assert b"\r\n" not in proc.stdout
+    sub_lines = proc.stdout.decode("utf-8", errors="strict").splitlines()
+    assert len(sub_lines) == 3
+    s0, s1, s2 = (json.loads(line) for line in sub_lines)
+    assert s0["error"]["code"] == PARSE_ERROR
+    assert s1["error"]["code"] == PARSE_ERROR
+    assert s2 == {"jsonrpc": "2.0", "id": 7, "result": {}}

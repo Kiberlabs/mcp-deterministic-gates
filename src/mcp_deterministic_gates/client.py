@@ -6,10 +6,12 @@ import contextvars
 from functools import lru_cache
 import http.client
 import json
+import math
 import os
 import re
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,11 +22,22 @@ from mcp_deterministic_gates.tools import TOOLS_BY_NAME, _validate_tool_args_dic
 
 DEFAULT_APIFY_BASE_URL = "https://api.apify.com"
 _ACTOR_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
-_COMPACT_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
+_COMPACT_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 _COMPACT_ENCODE = _COMPACT_ENCODER.encode
 _PINNED_IPS: contextvars.ContextVar[dict[tuple[str, int], tuple[str, ...]] | None] = (
     contextvars.ContextVar("_pinned_ips", default=None)
 )
+
+
+def _reject_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite JSON float: {token}")
+    return val
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -42,11 +55,27 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             url = f"https://[{host}]:{port}" if ":" in host else f"https://{host}:{port}"
             _, norm_host, port, pinned_ips = _resolve_https_url(url, field_name="endpoint_url")
 
+        has_timeout = (
+            isinstance(self.timeout, (int, float))
+            and not isinstance(self.timeout, bool)
+            and math.isfinite(self.timeout)
+        )
+        deadline = time.monotonic() + float(self.timeout) if has_timeout else None
+
         last_err: OSError | None = None
         sock: socket.socket | None = None
-        for ip_str in pinned_ips:
+        total_ips = len(pinned_ips)
+        for idx, ip_str in enumerate(pinned_ips):
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    last_err = TimeoutError("Connection timed out across pinned IPs")
+                    break
+                attempt_timeout: Any = remaining / (total_ips - idx)
+            else:
+                attempt_timeout = self.timeout
             try:
-                sock = socket.create_connection((ip_str, port), self.timeout, self.source_address)
+                sock = socket.create_connection((ip_str, port), attempt_timeout, self.source_address)
                 break
             except OSError as exc:
                 last_err = exc
@@ -64,7 +93,18 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         except OSError:
             pass
         try:
+            if deadline is not None:
+                tls_remaining = deadline - time.monotonic()
+                if tls_remaining <= 0:
+                    raise TimeoutError("Connection timed out before TLS handshake")
+                settimeout = getattr(self.sock, "settimeout", None)
+                if callable(settimeout):
+                    settimeout(tls_remaining)
             self.sock = self._context.wrap_socket(self.sock, server_hostname=norm_host)
+            if has_timeout:
+                settimeout = getattr(self.sock, "settimeout", None)
+                if callable(settimeout):
+                    settimeout(float(self.timeout))
         except Exception:
             try:
                 self.sock.close()
@@ -119,7 +159,18 @@ class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
-_SAFE_OPENER = urllib.request.build_opener(_PinnedHTTPSHandler(), _SSRFRedirectHandler())
+def _build_safe_opener() -> urllib.request.OpenerDirector:
+    """Build an HTTPS-only OpenerDirector excluding HTTP/FTP/File/Data/Proxy handlers."""
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(_PinnedHTTPSHandler())
+    opener.add_handler(_SSRFRedirectHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.UnknownHandler())
+    return opener
+
+
+_SAFE_OPENER = _build_safe_opener()
 _STDLIB_URLOPEN = urllib.request.urlopen
 
 
@@ -421,7 +472,13 @@ class ApifyGateClient:
             field_name="APIFY_API_BASE_URL",
         )
         endpoint_url = self.build_run_url(spec.actor_id)
-        payload_bytes = _COMPACT_ENCODE(validated_args).encode("utf-8")
+        try:
+            payload_bytes = _COMPACT_ENCODE(validated_args).encode("utf-8")
+        except ValueError as exc:
+            raise GateError(
+                "Tool arguments contain non-finite numeric values",
+                code="INVALID_PARAMS",
+            ) from exc
 
         request = urllib.request.Request(
             endpoint_url,
@@ -456,7 +513,7 @@ class ApifyGateClient:
                         code="UPSTREAM_ERROR",
                         status_code=status,
                     )
-                raw_body = response.read().decode("utf-8")
+                raw_bytes = response.read()
         except urllib.error.HTTPError as exc:
             raise self._map_http_error(exc, token) from exc
         except (TimeoutError, socket.timeout) as exc:
@@ -475,8 +532,13 @@ class ApifyGateClient:
             raise GateError(f"Apify network error: {msg}", code="NETWORK_ERROR") from exc
 
         try:
-            parsed = json.loads(raw_body)
-        except json.JSONDecodeError as exc:
+            raw_body = raw_bytes.decode("utf-8")
+            parsed = json.loads(
+                raw_body,
+                parse_constant=_reject_constant,
+                parse_float=_parse_finite_float,
+            )
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise GateError("Apify returned invalid JSON response", code="INVALID_RESPONSE") from exc
 
         if isinstance(parsed, list):
